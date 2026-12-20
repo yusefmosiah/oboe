@@ -284,10 +284,10 @@ fi
 # log, where beginning it again would wipe that.
 if [ \"${KOBOD_UPDATE_SETTLED:-}\" = 1 ]; then
   KOBO_PRESENT_UNLOCK=OWNER_ATTENDED_PANEL_SESSION \\
-    exec \"$root/bin/kobod\" --present \"$root/bin/kobo-a0\" >> /mnt/onboard/kobod.txt 2>&1
+    exec \"$root/bin/kobod\" --present \"$root/bin/kobo-choir\" >> /mnt/onboard/kobod.txt 2>&1
 fi
 KOBO_PRESENT_UNLOCK=OWNER_ATTENDED_PANEL_SESSION \\
-  exec \"$root/bin/kobod\" --present \"$root/bin/kobo-a0\" > /mnt/onboard/kobod.txt 2>&1
+  exec \"$root/bin/kobod\" --present \"$root/bin/kobo-choir\" > /mnt/onboard/kobod.txt 2>&1
 ";
 
 /// Shipped inside the package, because the thing an owner most needs to find

@@ -1,6 +1,7 @@
 # Handoff — Autoradio 0 (a0), Choir on Kobo, and Autoradio freshness
 
 Date: 2026-12-20
+Repo: `yusefmosiah/oboe` (`~/Dev/oboe`) — the thin Kobo/Autopaper/Autoradio experiment, cloned from Cobalt fork branch `a0-autoradio0` at `e998b4587`. The code actually running on N365 is `kobod` + `kobo-choir` (`examples/choir`), launched by `start.sh`.
 Scope: the Cobalt/Kobo thin-client spike, the replacement of the Cobalt launcher with our own single Autoradio app (a0), the iPhone Autoradio old-story fix, and the Texture code/data identity direction.
 
 This handoff is the narrative companion to the compact goal file:
