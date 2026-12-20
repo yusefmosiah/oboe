@@ -643,10 +643,10 @@ impl KoboApp for A0 {
 }
 
 fn main() -> ExitCode {
-    match kobo_sdk::run("autoradio0", A0::default()) {
+    match kobo_sdk::run("a0", A0::default()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("autoradio0: {error}");
+            eprintln!("a0: {error}");
             ExitCode::FAILURE
         }
     }
