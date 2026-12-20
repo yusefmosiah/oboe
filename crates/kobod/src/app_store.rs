@@ -83,6 +83,15 @@ const MANAGED_BUILTINS: &[BuiltinApp] = &[
         capabilities: &["network"],
     },
     BuiltinApp {
+        id: "choir",
+        title: "Choir",
+        label: "Choir",
+        summary: "Read Autopaper and files from your Choir computer.",
+        version: "1.0.0",
+        glyph: Glyph::Book,
+        capabilities: &["network", "frontlight-control"],
+    },
+    BuiltinApp {
         id: "gallery",
         title: "Components",
         label: "Components",

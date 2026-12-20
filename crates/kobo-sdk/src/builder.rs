@@ -28,6 +28,7 @@ impl ScreenBuilder {
             text_scale: None,
             overlay: None,
             reading: false,
+            top_bar_at_bottom: false,
             reading_font: None,
             accent: ScreenAccent::Inherit,
             actions: Vec::new(),
@@ -933,6 +934,13 @@ impl ScreenBuilder {
     #[must_use]
     pub const fn owns_back(mut self, owns_back: bool) -> Self {
         self.owns_back = owns_back;
+        self
+    }
+
+    /// Draws the auto-hiding top bar along the bottom edge instead of the top.
+    #[must_use]
+    pub const fn top_bar_at_bottom(mut self, bottom: bool) -> Self {
+        self.top_bar_at_bottom = bottom;
         self
     }
 
@@ -3193,6 +3201,7 @@ impl ScreenBuilder {
             // Off unless the finished screen asks for it, so nothing loses a
             // bar by being built through the builder.
             auto_hide_top_bar: false,
+            top_bar_at_bottom: self.top_bar_at_bottom,
             nodes: self.nodes,
             nav_bar: self.nav_bar,
             bottom_action: self.bottom_action,

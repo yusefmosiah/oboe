@@ -57,6 +57,7 @@ members = [
     "examples/hello",
     "examples/hn",
     "examples/books",
+    "examples/choir",
     "examples/launcher",
     "examples/magnet",
     "examples/settings",

@@ -8,6 +8,7 @@
         "audiobook",
         "brief",
         "calibre-web",
+        "choir",
         "fanshelf",
         "gutenbird",
         "hn",
@@ -221,6 +222,7 @@
         "height": 1448
       }
     ],
+    "choir": [],
     "crossword": [
       {
         "name": "crossword.png",

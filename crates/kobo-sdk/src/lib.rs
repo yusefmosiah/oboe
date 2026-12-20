@@ -508,6 +508,7 @@ pub struct ScreenBuilder {
     text_scale: Option<kobo_ui::TextScale>,
     overlay: Option<Box<Overlay>>,
     reading: bool,
+    top_bar_at_bottom: bool,
     reading_font: Option<FontHandle>,
     /// Left to the application unless the screen decides; see
     /// [`ScreenBuilder::accent`] and [`ScreenBuilder::without_accent`].

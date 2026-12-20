@@ -364,6 +364,9 @@ pub struct Memory {
     /// reader and a worse one to the first, and this record is the only
     /// storage the reader itself has.
     pub full_page: bool,
+    /// Puts the auto-hiding reader bar at the bottom edge, where a thumb
+    /// reaches it without covering the top line.
+    pub bar_at_bottom: bool,
 }
 
 impl Default for Memory {
@@ -378,6 +381,7 @@ impl Default for Memory {
             // comes back with a touch at the top and goes with the next
             // touch on the page. A reader who wants it pinned asks once.
             full_page: true,
+            bar_at_bottom: false,
             next_annotation_id: 1,
             scale: TextScale::default(),
             light: None,
@@ -409,6 +413,9 @@ impl Memory {
         // before the default changed opens on the whole page too.
         if !self.full_page {
             let _ = writeln!(text, "full 0");
+        }
+        if self.bar_at_bottom {
+            let _ = writeln!(text, "bar-bottom 1");
         }
         for bookmark in &self.bookmarks {
             let _ = writeln!(text, "mark {bookmark}");
@@ -454,6 +461,7 @@ impl Memory {
                 }
                 "light" => memory.light = value.parse().ok(),
                 "full" => memory.full_page = value == "1",
+                "bar-bottom" => memory.bar_at_bottom = value == "1",
                 "mark" => {
                     if let Ok(at) = value.parse() {
                         memory.bookmarks.insert(at);
@@ -599,6 +607,7 @@ pub mod action {
     pub const PLACE: &str = "reader-place-";
     /// Turns the bar away while reading, or asks for it back.
     pub const FULL_PAGE: &str = "reader-full-page";
+    pub const BAR_BOTTOM: &str = "reader-bar-bottom";
     /// Opens the book's own table of contents.
     pub const CONTENTS: &str = "reader-contents";
     /// Opens the links the page being read points at.
@@ -813,7 +822,8 @@ impl Reader {
         // the page rather than above it. A page that keeps its bar keeps a
         // line at its foot for the place as well, and the room for that line
         // comes off the page here, before a word of the book is set.
-        let mut area = metrics.prose_area_in(!self.memory.full_page, false, Face::Reading);
+        let bars_hidden = self.memory.full_page || self.memory.bar_at_bottom;
+        let mut area = metrics.prose_area_in(!bars_hidden, false, Face::Reading);
         self.foot = self.foot_room(panel, area);
         self.foot_width = area.width;
         area.height = area.height.saturating_sub(self.foot).max(1);
@@ -1649,6 +1659,7 @@ impl Reader {
                 Outcome::Repaint
             }
             action::FULL_PAGE => self.turn_full_page_over(panel),
+            action::BAR_BOTTOM => self.toggle_bar_bottom(panel),
             action::LIST_BACK => self.turn_list(false, panel),
             action::LIST_NEXT => self.turn_list(true, panel),
             action::LARGER => {
@@ -1765,6 +1776,17 @@ impl Reader {
         Outcome::Save
     }
 
+    /// Moves the auto-hiding toolbar between the top and bottom edges.
+    fn toggle_bar_bottom(&mut self, panel: &DisplayMetrics) -> Outcome {
+        self.memory.bar_at_bottom = !self.memory.bar_at_bottom;
+        if self.memory.bar_at_bottom {
+            self.memory.full_page = true;
+        }
+        self.set_chrome(Chrome::Hidden, panel);
+        self.repaginate(panel);
+        Outcome::Save
+    }
+
     /// The same as [`Self::act`], for an application that is handed a hashed
     /// identifier rather than a name.
     ///
@@ -1803,6 +1825,7 @@ impl Reader {
             action::BOOK.into(),
             action::LIGHT.into(),
             action::FULL_PAGE.into(),
+            action::BAR_BOTTOM.into(),
             action::CLOSE.into(),
             action::LARGER.into(),
             action::SMALLER.into(),
@@ -1953,10 +1976,8 @@ impl Reader {
             // is told about is a feature nobody has: every setting behind this
             // was built and shipped and could not be reached with a finger.
             //
-            // The light is its own control rather than a row inside the type
-            // panel. Brightness is judged against the page, and the type panel
-            // is large enough to hide it.
-            .top_bar_glyph(action::LIGHT, "Front light", kobo_ui::Glyph::Light)
+            // The light lives inside the Aa panel, leaving the bar's second
+            // control free for an application's own action.
             .top_bar_action(action::CONTROLS, "Aa");
         if let Some(font) = self.publisher_font {
             screen = screen.reading_font(font);
@@ -2101,8 +2122,9 @@ impl Reader {
             // muted place at the foot when the bar is kept. This is the point
             // of the reading screen.
             return screen
+                .top_bar_at_bottom(self.memory.bar_at_bottom)
                 .build()
-                .with_auto_hidden_top_bar(self.memory.full_page);
+                .with_auto_hidden_top_bar(self.memory.full_page || self.memory.bar_at_bottom);
         }
         // A panel over the page rather than a bar under it. A bar takes its
         // height out of the content, so opening the controls repaginated the
@@ -2117,15 +2139,14 @@ impl Reader {
         // On a page measured without the bar, the bar the panel hangs from is
         // drawn over the page too. Laid out above it, it pushed the page down
         // and the last lines were cut off for as long as the panel was open.
-        match self.chrome {
-            Chrome::Light => screen
-                .popover(action::LIGHT, |panel| Self::light_panel(self, panel))
-                .build(),
-            _ => screen
-                .popover(action::CONTROLS, |panel| self.controls_panel(panel))
-                .build(),
-        }
-        .with_auto_hidden_top_bar(self.memory.full_page)
+        let panel = match self.chrome {
+            Chrome::Light => screen.popover(action::LIGHT, |panel| Self::light_panel(self, panel)),
+            _ => screen.popover(action::CONTROLS, |panel| self.controls_panel(panel)),
+        };
+        panel
+            .top_bar_at_bottom(self.memory.bar_at_bottom)
+            .build()
+            .with_auto_hidden_top_bar(self.memory.full_page || self.memory.bar_at_bottom)
     }
 
     /// What the light control opens: the front light and nothing else.
@@ -2203,6 +2224,17 @@ impl Reader {
                 u8::try_from(scale.step().saturating_mul(100) / (TextScale::STEPS.len() - 1))
                     .unwrap_or(100),
             );
+        let light = self.memory.light.unwrap_or(0);
+        panel = panel
+            .stepper(
+                format!("{light}%"),
+                action::DIMMER,
+                Glyph::Minus,
+                action::BRIGHTER,
+                Glyph::Plus,
+            )
+            .stepper_ends(light > 0, light < 100)
+            .stepper_track(light);
 
         // Everything else the panel holds is one tap that does one thing, and
         // each of them has a picture the reader has already met somewhere: a
@@ -2247,12 +2279,21 @@ impl Reader {
         // are looking at.
         row.push((
             action::FULL_PAGE.to_owned(),
-            if self.memory.full_page {
+            if self.memory.full_page || self.memory.bar_at_bottom {
                 "Show bar"
             } else {
                 "Full page"
             },
             Glyph::Reader,
+        ));
+        row.push((
+            action::BAR_BOTTOM.to_owned(),
+            if self.memory.bar_at_bottom {
+                "Bar at top"
+            } else {
+                "Bar at bottom"
+            },
+            Glyph::Previous,
         ));
         // Four across at most: a fifth control on this panel would be narrower
         // than a fingertip, and the row wraps rather than shrinking. When it

@@ -118,6 +118,7 @@ const INSTALLED_PACKAGES: &[(&str, Option<&str>)] = &[
     ("kobo-todo", None),
     ("kobo-brief", None),
     ("kobo-chat", None),
+    ("kobo-choir", None),
     ("kobo-gutenbird", None),
     ("kobo-gallery", None),
     ("kobo-tictactoe", None),

@@ -97,6 +97,7 @@ const categories = {
   brief: "Reading",
   "calibre-web": "Reading",
   chat: "Developer",
+  choir: "Reading",
   crossword: "Games",
   deck: "Devices",
   draft: "Productivity",

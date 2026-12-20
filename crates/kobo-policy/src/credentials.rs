@@ -271,6 +271,7 @@ pub fn may_set(app: &str, name: &str) -> bool {
         "chat" => matches!(name, "openai" | "anthropic" | "gemini"),
         "lichess" => name == "lichess",
         "zotero-reader" => name == "zotero",
+        "choir" => name == "choir",
         _ => false,
     }
 }
@@ -339,6 +340,9 @@ pub fn allowed_request(
     }
     if app == "rss-miniflux" {
         return miniflux::allowed_unbound(credential, url, usage, body, content_type);
+    }
+    if app == "choir" {
+        return choir_credential_allowed(credential, url, usage);
     }
     if let Some(allowed) = store_app_credential_allowed(app, credential, url, usage, body) {
         return allowed;
@@ -676,6 +680,37 @@ fn wallabag_entry_document(path: &str) -> bool {
             .strip_suffix(".json")
             .and_then(|prefix| prefix.rsplit('/').next())
             .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Binds the Choir app's key to the read-only Choir endpoints it uses.
+fn choir_credential_allowed(credential: &Credential, url: &str, usage: CredentialUse) -> bool {
+    if credential.secret != "choir"
+        || credential.header != SecretHeader::Bearer
+        || !has_origin(url, "choir.news", 443)
+    {
+        return false;
+    }
+    let Some(path) = parsed_path(url) else {
+        return false;
+    };
+    if path.contains("..") || path.contains('\\') {
+        return false;
+    }
+    let path = clean_path(&path);
+    match usage {
+        CredentialUse::Fetch => {
+            path == "/api/files"
+                || path.starts_with("/api/files/")
+                || (path.starts_with("/api/texture/documents/")
+                    && path.len() > "/api/texture/documents/".len())
+                || (path.starts_with("/api/texture/revisions/")
+                    && path.len() > "/api/texture/revisions/".len())
+        }
+        // The one write the app needs is the computer's existing PDF/text
+        // projection, which creates a Texture document for one file path.
+        CredentialUse::Post => path == "/api/texture/files/open",
+        CredentialUse::Put | CredentialUse::Patch => false,
+    }
 }
 
 fn parsed_path(url: &str) -> Option<String> {

@@ -1,0 +1,13 @@
+{
+  "id": "choir",
+  "display_name": "Choir",
+  "short_label": "Choir",
+  "summary": "Read Autopaper and files from your Choir computer.",
+  "version": "1.0.0",
+  "release_notes": "First local build: Autopaper reading and read-only Choir computer files.",
+  "glyph": "book",
+  "capabilities": [
+    "network",
+    "frontlight-control"
+  ]
+}

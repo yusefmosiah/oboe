@@ -46,7 +46,8 @@ fn the_way_back_stands_on_the_margin_with_the_clock_and_the_page() {
             .expect("the way back");
         // The stroke of the arrow begins three eighths of the way across the
         // mark, less half its own weight.
-        let mark = bar_mark(back);
+        let visual = back_visual_rect(back, &metrics);
+        let mark = bar_mark(visual);
         let ink = mark.x + mark.width * 3 / 8 - mark.width / 24;
         assert!(
             (ink - metrics.screen_margin()).abs() <= 1,

@@ -1549,7 +1549,11 @@ pub fn top_bar_touch(
     if !screen.auto_hide_top_bar || chrome.status.is_some() || bar_holds_open_panel(screen) {
         return None;
     }
-    let within_band = y >= 0 && y < metrics.top_bar_height();
+    let within_band = if screen.top_bar_at_bottom {
+        y >= metrics.height - metrics.top_bar_height() && y < metrics.height
+    } else {
+        y >= 0 && y < metrics.top_bar_height()
+    };
     match (state, within_band) {
         // Asking for it back.
         (TopBarState::Hidden, true) => Some(TopBarState::Shown),
@@ -2111,6 +2115,10 @@ pub struct Screen {
     /// shell repaints from the screen it already holds, so the band answers
     /// even when the application that drew it has stopped answering.
     pub auto_hide_top_bar: bool,
+    /// Draw the top bar along the bottom edge instead of the top. Meaningful
+    /// with `auto_hide_top_bar`, where the bar is an overlay revealed by a
+    /// touch on its band; the band is the bottom strip.
+    pub top_bar_at_bottom: bool,
     pub nodes: Vec<Node>,
     /// Optional fixed bottom bar, pinned to the panel rather than the flow.
     pub nav_bar: Option<NavBar>,
@@ -2346,6 +2354,7 @@ impl Screen {
             id,
             top_bar: None,
             auto_hide_top_bar: false,
+            top_bar_at_bottom: false,
             nodes,
             nav_bar: None,
             bottom_action: None,
@@ -2745,7 +2754,14 @@ impl Screen {
 
         if let Some(top_bar) = self.top_bar.as_ref().filter(|_| bar_over_content) {
             // Last, so it is drawn over the page and a tap on it is the bar's.
-            layout_top_bar(top_bar, chrome, metrics, band, &mut layout);
+            // A bar placed at the bottom is still the same chrome: the top bar
+            // shape at the bottom edge, over the page.
+            let top = if self.top_bar_at_bottom {
+                metrics.height - metrics.top_bar_height()
+            } else {
+                band
+            };
+            layout_top_bar(top_bar, chrome, metrics, top, &mut layout);
         }
         if let Some(nav_bar) = &self.nav_bar {
             layout_nav_bar(nav_bar, metrics, &mut layout);
@@ -3555,6 +3571,7 @@ fn layout_top_bar(
     let margin = metrics.screen_margin();
     let height = metrics.top_bar_height();
     let width = metrics.width - 2 * margin;
+    let controls_top = top;
     layout.nodes.push(LayoutNode {
         id: top_bar.id,
         rect: Rect {
@@ -3578,24 +3595,24 @@ fn layout_top_bar(
     let mut title_x = margin;
     let mut title_width = width;
     if chrome.back {
-        // The arrow stands on the margin, where the clock above it and the
-        // page under it begin, and its target reaches out towards the bezel
-        // to put it there. Centred in a square that started at the margin it
-        // stood a third of a centimetre in from everything else on the
-        // screen, a mark belonging to neither the edge nor the title.
-        let x = max(0, margin - hang.back);
+        // A generous target: the whole left end of the bar, including any
+        // strip the called-up bar leaves above its controls, and about two
+        // fingers wide. The mark itself stays inset from the bezel and is
+        // drawn at proportion by `draw_back_arrow`.
+        let back_width = max(control, metrics.touch_target_default() * 2).saturating_add(margin);
+        let x = 0;
         layout.nodes.push(LayoutNode {
             id: top_bar.id,
             rect: Rect {
                 x,
-                y: top + (height - control) / 2,
-                width: control,
-                height: control,
+                y: top,
+                width: back_width,
+                height,
             },
             kind: LayoutKind::Back,
             text_lines: Vec::new(),
         });
-        let taken = (x + control).saturating_sub(margin);
+        let taken = (x + back_width).saturating_sub(margin);
         title_x = title_x.saturating_add(taken);
         title_width = title_width.saturating_sub(taken);
     }
@@ -3646,7 +3663,7 @@ fn layout_top_bar(
             id: top_bar.id,
             rect: Rect {
                 x: action_right - action_width,
-                y: top + (height - control) / 2,
+                y: controls_top + (height - control) / 2,
                 width: action_width,
                 height: control,
             },
@@ -3665,7 +3682,7 @@ fn layout_top_bar(
         id: top_bar.id,
         rect: Rect {
             x: title_x,
-            y: top + (height - BAR_TITLE.line_height()) / 2,
+            y: controls_top + (height - BAR_TITLE.line_height()) / 2,
             width: max(0, title_width),
             height: BAR_TITLE.line_height(),
         },
@@ -3685,7 +3702,7 @@ fn layout_top_bar(
         id: top_bar.id,
         rect: Rect {
             x: 0,
-            y: top + height,
+            y: controls_top + height,
             width: metrics.width,
             height: metrics.rule_thickness(),
         },
@@ -19176,7 +19193,7 @@ fn paint_layout(
                 tone::INK,
                 clip,
             ),
-            LayoutKind::Back => draw_back_arrow(surface, node.rect, clip),
+            LayoutKind::Back => draw_back_arrow(surface, node.rect, metrics, clip),
             // A picture in the bar, drawn from the same geometry as every other
             // icon so it cannot arrive as a low-contrast bitmap that vanishes
             // on a grey panel.
@@ -20618,11 +20635,31 @@ fn draw_nav_label(
 /// It used to fill four fifths of its touch target while a bar glyph filled
 /// three, so Back came out a third larger than the refresh mark beside it and
 /// the bar looked like two different sets of chrome.
-fn draw_back_arrow(surface: &mut Surface, rect: Rect, clip: Rect) {
+fn back_visual_rect(rect: Rect, metrics: &DisplayMetrics) -> Rect {
+    let height = metrics.top_bar_height();
+    let inset = rect.height.saturating_sub(height).max(0);
+    let control = min(metrics.touch_target_default(), height);
+    let hang = bar_mark_hang(control);
+    Rect {
+        x: metrics.screen_margin().saturating_sub(hang.back),
+        y: rect
+            .y
+            .saturating_add(inset)
+            .saturating_add((height - control) / 2),
+        width: control,
+        height: control,
+    }
+}
+
+fn draw_back_arrow(surface: &mut Surface, rect: Rect, metrics: &DisplayMetrics, clip: Rect) {
+    // The touch target is deliberately larger than the mark. Draw the mark
+    // where a top bar control sits: inset from the bezel by the screen margin,
+    // vertically centred in the bar's own height rather than in the extra
+    // strip a called-up bar reserves above it.
     draw_vector(
         surface,
         &vector::back_arrow(),
-        bar_mark(rect),
+        bar_mark(back_visual_rect(rect, metrics)),
         clip,
         tone::INK,
     );

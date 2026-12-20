@@ -1100,6 +1100,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kobo-choir"
+version = "0.3.73"
+dependencies = [
+ "kobo-bookview",
+ "kobo-json",
+ "kobo-read",
+ "kobo-sdk",
+]
+
+[[package]]
 name = "kobo-cli"
 version = "0.3.73"
 dependencies = [

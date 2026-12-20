@@ -6669,14 +6669,24 @@ fn encode_top_bar(
     output: &mut Vec<u8>,
     top_bar: Option<&TopBar>,
     auto_hide: bool,
+    at_bottom: bool,
     version: u8,
 ) -> Result<(), ProtocolError> {
     let auto_hide = auto_hide && version >= AUTO_HIDDEN_TOP_BAR_VERSION;
+    // Presence is bit 0, auto-hide bit 1, bottom strip bit 2. A bar at the
+    // bottom is still the top-bar structure, placed along the other edge.
+    let mut flag = u8::from(top_bar.is_some());
+    if auto_hide {
+        flag |= 2;
+    }
+    if at_bottom {
+        flag |= 4;
+    }
     let Some(top_bar) = top_bar else {
-        output.push(if auto_hide { 2 } else { 0 });
+        output.push(flag);
         return Ok(());
     };
-    output.push(if auto_hide { 3 } else { 1 });
+    output.push(flag);
     push_u32(output, top_bar.id.0);
     push_string(output, &top_bar.title)?;
     // A count rather than a flag. One control was the whole shape of this bar
@@ -6707,6 +6717,7 @@ fn encode_screen(
         output,
         screen.top_bar.as_ref(),
         screen.auto_hide_top_bar,
+        screen.top_bar_at_bottom,
         version,
     )?;
     match &screen.nav_bar {
@@ -8273,17 +8284,18 @@ fn decode_screen(
 ) -> Result<Screen, ProtocolError> {
     let id = reader.u32()?;
     let bar_flag = reader.u8()?;
-    // 2 and 3 are 0 and 1 with the auto-hide bit set, and only protocol 15
-    // and later may set it, so an older payload naming them is malformed
-    // rather than quietly granted a hidden way out.
-    let auto_hide_top_bar = match bar_flag {
-        2 | 3 if version >= AUTO_HIDDEN_TOP_BAR_VERSION => true,
-        2 | 3 => return Err(ProtocolError::InvalidValue("top bar flag")),
-        _ => false,
-    };
-    let top_bar = match bar_flag {
-        0 | 2 => None,
-        1 | 3 => {
+    if bar_flag > 7 {
+        return Err(ProtocolError::InvalidValue("top bar flag"));
+    }
+    // Bit 0 is presence, bit 1 auto-hide (protocol 15+), bit 2 bottom strip.
+    let auto_hide_top_bar = bar_flag & 2 != 0;
+    if auto_hide_top_bar && version < AUTO_HIDDEN_TOP_BAR_VERSION {
+        return Err(ProtocolError::InvalidValue("top bar flag"));
+    }
+    let top_bar_at_bottom = bar_flag & 4 != 0;
+    let top_bar = match bar_flag & 1 {
+        0 => None,
+        1 => {
             let bar_id = NodeId(reader.u32()?);
             let title = reader.string()?;
             let count = usize::from(reader.u8()?);
@@ -8465,6 +8477,7 @@ fn decode_screen(
     screen.text_scale = text_scale;
     screen.reading = reading;
     screen.auto_hide_top_bar = auto_hide_top_bar;
+    screen.top_bar_at_bottom = top_bar_at_bottom;
     screen.reading_font = reading_font;
     screen.typography = if version < FOLIO_VERSION {
         kobo_ui::Typography::Paperback
