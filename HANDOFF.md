@@ -56,12 +56,12 @@ Device binaries currently deployed:
 |---|---|
 | `/mnt/onboard/.adds/cobalt/bin/kobo-a0` | `95a676bb8e5d8d4b54e6b55de64db794f7a6b00a7a7da453a34c999c750f2d36` |
 | `/mnt/onboard/.adds/cobalt/bin/kobod` | `6b09da7a0f53b975b290fc28ba49df77bc96bf419e1ab09efd62146e6d7871b8` |
-| `/mnt/onboard/.adds/cobalt/bin/kobo-choir` | `278de1ed7b70f95a546d953df87ff9600cdb7f3c1c108bb1eb4db0762e6c0223` |
+| `/mnt/onboard/.adds/cobalt/bin/kobo-choir` | `9c23bbe59c34672664777d3312a270ed06a2b231c241178c8de2a05fa253edd3` (collapses adjacent identical citation markers; next launch uses it) |
 
 `kobod` must be built with `--features device-write`; the earlier rebuild without it removed `--present` and prevented Cobalt/a0 from opening the panel. The local `target/armv7-unknown-linux-musleabihf/release/kobod` now has the feature.
 
 Tests run and passing:
-- Cobalt: `kobo-a0` 5, `kobo-choir` 5, `kobo-cli` 1171 (1 ignored), `kobo-ui` 523, `kobo-read` 190, `kobo-protocol` 182, `kobod` 298, `kobo-policy`/`kobo-sdk` pass.
+- Cobalt: `kobo-a0` 5, `kobo-choir` 6 (includes adjacent identical citation marker collapse), `kobo-cli` 1171 (1 ignored), `kobo-ui` 523, `kobo-read` 190, `kobo-protocol` 182, `kobod` 298, `kobo-policy`/`kobo-sdk` pass.
 - `cargo fmt --all -- --check` passes.
 - The Kobo device was not tested interactively after the final launch-script change; open the **Autoradio 0** menu entry on the device to verify.
 
@@ -142,6 +142,6 @@ Proof so far:
 ## Overnight mission update (2026-12-20, device connected over USB)
 
 - The KOReader `a0.koplugin` and `/mnt/onboard/.adds/koreader/patches/2-a0-autostart.lua` were removed from N365 over USB; KOReader v2026.07.1 remains installed as a normal reader.
-- Device Cobalt `/mnt/onboard/.adds/cobalt/start.sh` now presents the real Choir/Autopaper app `kobo-choir` (`278de1ed7b70f95a546d953df87ff9600cdb7f3c1c108bb1eb4db0762e6c0223`) directly, and the NickelMenu label was changed from `Autoradio 0` to `Choir`. `start-cobalt.sh` remains the old-launcher rollback. The discarded `kobo-a0` presentation binary remains on device only as fallback.
+- Device Cobalt `/mnt/onboard/.adds/cobalt/start.sh` now presents the real Choir/Autopaper app `kobo-choir` (`9c23bbe59c34672664777d3312a270ed06a2b231c241178c8de2a05fa253edd3`, deployed 2026-12-20) directly, and the NickelMenu label was changed from `Autoradio 0` to `Choir`. `start-cobalt.sh` remains the old-launcher rollback. The discarded `kobo-a0` presentation binary remains on device only as fallback.
 - Owner overnight direction for K17: make the Kobo as useful as possible with the Choir platform; **Autopaper as a physical newspaper** for waking up instead of surveillance media is the anchor; cherish N365 now and scale e-ink hardware later; the thinner the client the better. Do not skip ads: an ad or two is fine, prefer more/better content with ads over less/worse content or excess resource use. One narrowly scoped on-device voice model is allowed only where podcast time matching requires it; general AI/TTS/DJ/learning stay on the Choir computer.
 - Fresh first slice is P0: real Autopaper physical-newspaper flow on N365 via the existing `kobo-choir` HTTPS app (verify direct launch, current front/section/story/source, refresh, Back/exit, stock reader return), then S0 freshness landing and S2 server programme/queue/speech API. Full mission is `go-choir/docs/definitions/choir-kobo-thin-client-and-autoradio-2026-12-20.md` (registered in the campaign as K17).
