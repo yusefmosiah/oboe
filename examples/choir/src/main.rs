@@ -26,6 +26,8 @@ const RESPONSE_CEILING: u32 = 4 * 1024 * 1024;
 const FILE_CEILING: u32 = 4 * 1024 * 1024;
 const DOWNLOAD_CHUNK: u32 = 2 * 1024 * 1024;
 const MAX_BOOK_BYTES: usize = 16 * 1024 * 1024;
+const RADIO_CEILING: u32 = 32 * 1024;
+const RADIO_QUEUE_PAGE: usize = 5;
 
 const REFRESH: &str = "refresh";
 const PREVIOUS: &str = "previous";
@@ -40,6 +42,7 @@ enum View {
     Sections,
     Files,
     Inbox,
+    Radio,
     Related,
     Source,
 }
@@ -166,6 +169,54 @@ struct Related {
     meta: StoryMeta,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct RadioEntry {
+    id: String,
+    kind: String,
+    state: String,
+    title: String,
+    caption: String,
+    est_seconds: u32,
+    updated_at: String,
+    speech_url: Option<String>,
+    source_label: String,
+}
+
+impl RadioEntry {
+    fn summary_line(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.kind.is_empty() {
+            parts.push(self.kind.clone());
+        }
+        if self.est_seconds > 0 {
+            let minutes = self.est_seconds / 60;
+            let seconds = self.est_seconds % 60;
+            parts.push(if minutes > 0 {
+                format!("{minutes}m {seconds:02}s")
+            } else {
+                format!("{seconds}s")
+            });
+        }
+        let stamp = compact_timestamp(&self.updated_at);
+        if !stamp.is_empty() {
+            parts.push(stamp);
+        }
+        if !self.source_label.is_empty() {
+            parts.push(self.source_label.clone());
+        }
+        parts.join(" · ")
+    }
+}
+
+#[derive(Debug, Default)]
+struct RadioProgramme {
+    on_air: Option<RadioEntry>,
+    queue: Vec<RadioEntry>,
+    queue_total: usize,
+    speech_available: bool,
+    generated_at: String,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FileKind {
     Text,
@@ -186,6 +237,7 @@ enum Awaiting {
     Related {
         route: String,
     },
+    Radio,
     Listing {
         location: Location,
         path: Vec<String>,
@@ -249,6 +301,11 @@ struct Choir {
     reading_route: Option<String>,
     story_sources: Vec<Source>,
     view_before_related: View,
+    radio: Option<RadioProgramme>,
+    radio_loaded: bool,
+    radio_loading: bool,
+    radio_page: usize,
+    radio_error: Option<String>,
     related: Vec<Related>,
     related_route: Option<String>,
     related_loaded: bool,
@@ -292,6 +349,11 @@ impl Default for Choir {
             reading_route: None,
             story_sources: Vec::new(),
             view_before_related: View::Home,
+            radio: None,
+            radio_loaded: false,
+            radio_loading: false,
+            radio_page: 0,
+            radio_error: None,
             related: Vec::new(),
             related_route: None,
             related_loaded: false,
@@ -692,6 +754,97 @@ fn parse_front(bytes: &[u8]) -> Option<FrontPage> {
     })
 }
 
+fn parse_radio_entry(row: &Value) -> Option<RadioEntry> {
+    let id = row.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    let title = row
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if id.is_empty() && title.is_empty() {
+        return None;
+    }
+    let speech_url = row
+        .get("speech_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| {
+            if url.starts_with('/') {
+                format!("{BASE}{url}")
+            } else {
+                url.to_owned()
+            }
+        });
+    Some(RadioEntry {
+        id: id.to_owned(),
+        kind: row
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        state: row
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        title: if title.is_empty() {
+            "Untitled".to_owned()
+        } else {
+            title.to_owned()
+        },
+        caption: row
+            .get("caption")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        est_seconds: u32::try_from(json_usize(row.get("est_seconds"))).unwrap_or(u32::MAX),
+        updated_at: row
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        speech_url,
+        source_label: row
+            .get("source")
+            .and_then(|source| source.get("label"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+    })
+}
+
+fn parse_radio_programme(bytes: &[u8]) -> Option<RadioProgramme> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let root = kobo_json::parse(text).ok()?;
+    let rows = root.get("queue")?.as_array()?;
+    let queue: Vec<RadioEntry> = rows.iter().filter_map(parse_radio_entry).collect();
+    let on_air = root.get("on_air").and_then(parse_radio_entry);
+    let queue_total = json_usize(root.get("queue_total")).max(queue.len());
+    let speech_available = root
+        .get("speech")
+        .and_then(|speech| speech.get("available"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(RadioProgramme {
+        on_air,
+        queue,
+        queue_total,
+        speech_available,
+        generated_at: root
+            .get("generated_at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+    })
+}
+
 fn parse_related(bytes: &[u8]) -> Option<Vec<Related>> {
     let text = std::str::from_utf8(bytes).ok()?;
     let root = kobo_json::parse(text).ok()?;
@@ -1061,12 +1214,63 @@ impl Choir {
         }
     }
 
+    fn start_radio(&mut self, context: &mut Context) {
+        if self.task.is_some() {
+            return;
+        }
+        self.radio_error = None;
+        self.radio_loading = true;
+        let url = format!("{BASE}/api/autoradio/thin/programme?recent=3");
+        if !self.spawn(
+            context,
+            self.private_fetch(url, RADIO_CEILING),
+            Awaiting::Radio,
+        ) {
+            self.radio_loading = false;
+            self.radio_error = self.trouble.take();
+        }
+    }
+
+    fn open_radio_entry(&mut self, context: &mut Context, entry: RadioEntry) {
+        let mut text = String::new();
+        text.push_str(&entry.title);
+        text.push_str("\n\n");
+        let summary = entry.summary_line();
+        if !summary.is_empty() {
+            text.push_str(&summary);
+            text.push_str("\n\n");
+        }
+        if !entry.state.is_empty() {
+            text.push_str(&format!("State: {}\n", entry.state));
+        }
+        if !entry.id.is_empty() {
+            text.push_str(&format!("Entry: {}\n", entry.id));
+        }
+        if entry.speech_url.is_none() {
+            text.push_str("Server speech: not available for this entry\n");
+        } else if !self
+            .radio
+            .as_ref()
+            .is_some_and(|programme| programme.speech_available)
+        {
+            text.push_str("Server speech: not configured on the Choir computer yet\n");
+        } else {
+            text.push_str("Server speech: available\n");
+        }
+        if !entry.caption.is_empty() {
+            text.push_str("\n");
+            text.push_str(&entry.caption);
+        }
+        self.open_bytes(context, "autoradio.txt", text.as_bytes(), &entry.title);
+    }
+
     fn refresh_current(&mut self, context: &mut Context) {
         match self.view {
             View::Paper => self.start_front(context),
             View::Files | View::Inbox => {
                 self.start_listing(context, self.location, self.path.clone());
             }
+            View::Radio => self.start_radio(context),
             View::Sections => {
                 self.view = View::Paper;
                 self.start_front(context);
@@ -1421,6 +1625,7 @@ impl Choir {
             View::Sections => self.sections_screen(),
             View::Files => self.list_screen(context, Location::Computer),
             View::Inbox => self.list_screen(context, Location::Inbox),
+            View::Radio => self.radio_screen(context),
             View::Related => self.related_screen(context),
             View::Source => self.source_screen(context),
         }
@@ -1614,6 +1819,90 @@ impl Choir {
         screen.build()
     }
 
+    fn radio_screen(&self, context: &Context) -> Screen {
+        let mut screen = ScreenBuilder::new("choir-radio")
+            .top_bar("Autoradio")
+            .top_bar_glyph(REFRESH, "Refresh", Glyph::Refresh);
+        if let Some(error) = &self.radio_error {
+            screen = screen.banner(
+                if self.radio.is_none() {
+                    BannerLevel::Error
+                } else {
+                    BannerLevel::Attention
+                },
+                error.clone(),
+            );
+        }
+        if self.radio_loading && self.radio.is_none() {
+            return screen.skeleton(6).build();
+        }
+        let Some(programme) = &self.radio else {
+            return screen
+                .empty_state("No Autoradio programme yet.")
+                .bottom_action(REFRESH, "Refresh")
+                .build();
+        };
+        if !programme.generated_at.is_empty() {
+            screen = screen.secondary(format!(
+                "Programme from {}",
+                full_timestamp(&programme.generated_at)
+            ));
+        }
+        screen = screen.section("On air");
+        if let Some(entry) = &programme.on_air {
+            let summary = entry.summary_line();
+            let raw = if summary.is_empty() {
+                entry.title.clone()
+            } else {
+                format!("{} · {}", entry.title, summary)
+            };
+            let line = kobo_sdk::drawable(&context.clamped_row(&raw, 2, false)).into_owned();
+            let end = line.len();
+            screen = screen.text_linking(line, [("radio-onair".to_owned(), 0, end)]);
+        } else {
+            screen = screen.secondary("Nothing on air.");
+        }
+        let queue_title = if programme.queue_total > programme.queue.len() {
+            format!("Up next · {} total", programme.queue_total)
+        } else {
+            format!("Up next · {}", programme.queue.len())
+        };
+        screen = screen.section(queue_title);
+        if programme.queue.is_empty() {
+            screen = screen.secondary("The queue is empty.");
+        } else {
+            let pages = programme.queue.len().div_ceil(RADIO_QUEUE_PAGE);
+            let page = self.radio_page.min(pages.saturating_sub(1));
+            let start = page * RADIO_QUEUE_PAGE;
+            let end = (start + RADIO_QUEUE_PAGE).min(programme.queue.len());
+            let rows: Vec<(String, String, String, RowLead)> = (start..end)
+                .map(|index| {
+                    let entry = &programme.queue[index];
+                    (
+                        format!("radio-{index}"),
+                        entry.title.clone(),
+                        entry.summary_line(),
+                        RowLead::from(Glyph::Headphones),
+                    )
+                })
+                .collect();
+            screen = screen.rows(rows);
+            if pages > 1 {
+                screen = screen.page_turns(PREVIOUS, NEXT).page_position(
+                    u16::try_from(page + 1).unwrap_or(u16::MAX),
+                    u16::try_from(pages).unwrap_or(u16::MAX),
+                );
+            }
+        }
+        if !programme.speech_available {
+            screen = screen.secondary("Server speech is not configured yet.");
+        }
+        if self.radio_loading {
+            screen = screen.secondary("Refreshing…");
+        }
+        screen.build()
+    }
+
     fn home_screen(&self) -> Screen {
         let mut screen = ScreenBuilder::new("choir-home")
             .top_bar("Choir")
@@ -1625,6 +1914,7 @@ impl Choir {
         screen
             .buttons([
                 ("paper", "Autopaper"),
+                ("radio", "Autoradio"),
                 ("files", "Choir computer"),
                 ("inbox", "From Mac"),
                 ("key", "Choir key"),
@@ -1891,6 +2181,10 @@ impl Choir {
                     self.show(context);
                 }
             }
+            View::Radio => {
+                self.view = View::Home;
+                self.show(context);
+            }
             View::Related => {
                 self.view = self.view_before_related;
                 self.show(context);
@@ -2086,6 +2380,24 @@ impl KoboApp for Choir {
                 }
                 self.show(context);
             }
+            a if a == action_id("radio") => {
+                self.view = View::Radio;
+                self.trouble = None;
+                if !self.radio_loaded {
+                    self.start_radio(context);
+                }
+                self.show(context);
+            }
+            a if a == action_id("radio-onair") => {
+                if let Some(entry) = self
+                    .radio
+                    .as_ref()
+                    .and_then(|programme| programme.on_air.clone())
+                {
+                    self.open_radio_entry(context, entry);
+                }
+                self.show(context);
+            }
             a if a == action_id("files") => {
                 self.view = View::Files;
                 self.start_listing(context, Location::Computer, Vec::new());
@@ -2120,6 +2432,7 @@ impl KoboApp for Choir {
                     View::Files | View::Inbox => {
                         self.list_page = self.list_page.saturating_sub(1);
                     }
+                    View::Radio => self.radio_page = self.radio_page.saturating_sub(1),
                     View::Home | View::Sections | View::Related | View::Source => {}
                 }
                 self.show(context);
@@ -2138,6 +2451,7 @@ impl KoboApp for Choir {
                     View::Files | View::Inbox => {
                         self.list_page = self.list_page.saturating_add(1);
                     }
+                    View::Radio => self.radio_page = self.radio_page.saturating_add(1),
                     View::Home | View::Sections | View::Related | View::Source => {}
                 }
                 self.show(context);
@@ -2158,6 +2472,24 @@ impl KoboApp for Choir {
                     if a == action_id(&format!("story-{index}")) {
                         self.open_story(context, index);
                         self.show(context);
+                        return;
+                    }
+                }
+                for index in 0..self
+                    .radio
+                    .as_ref()
+                    .map_or(0, |programme| programme.queue.len())
+                {
+                    if a == action_id(&format!("radio-{index}")) {
+                        if let Some(entry) = self
+                            .radio
+                            .as_ref()
+                            .and_then(|programme| programme.queue.get(index))
+                            .cloned()
+                        {
+                            self.open_radio_entry(context, entry);
+                            self.show(context);
+                        }
                         return;
                     }
                 }
@@ -2316,6 +2648,38 @@ impl KoboApp for Choir {
                     self.opening = None;
                 }
             },
+            Awaiting::Radio => {
+                self.radio_loading = false;
+                match outcome {
+                    TaskOutcome::Completed(bytes) => match parse_radio_programme(&bytes) {
+                        Some(programme) => {
+                            self.radio = Some(programme);
+                            self.radio_loaded = true;
+                            self.radio_error = None;
+                            self.radio_page = 0;
+                        }
+                        None => {
+                            self.radio_loaded = true;
+                            self.radio_error =
+                                Some("The Autoradio programme could not be read.".to_owned());
+                        }
+                    },
+                    TaskOutcome::Failed(error) => {
+                        self.radio_loaded = true;
+                        self.radio_error = Some(
+                            if matches!(error, TaskError::NoCredential | TaskError::Unauthorized) {
+                                self.private_failure(error)
+                            } else {
+                                format!(
+                                    "The Autoradio programme could not be fetched: {}",
+                                    Failure::of(error).advice
+                                )
+                            },
+                        );
+                    }
+                    TaskOutcome::Cancelled => {}
+                }
+            }
             Awaiting::Related { route } => match outcome {
                 TaskOutcome::Completed(bytes) => {
                     if self.related_route.as_deref() == Some(route.as_str()) {
@@ -2609,7 +2973,13 @@ impl KoboApp for Choir {
                         self.start_listing(context, self.location, self.path.clone());
                     }
                     View::Paper if !self.paper_loaded => self.start_front(context),
-                    View::Home | View::Paper | View::Sections | View::Related | View::Source => {}
+                    View::Radio if !self.radio_loaded => self.start_radio(context),
+                    View::Home
+                    | View::Paper
+                    | View::Sections
+                    | View::Radio
+                    | View::Related
+                    | View::Source => {}
                 }
             }
             self.show(context);
@@ -2689,6 +3059,25 @@ mod tests {
         assert!(html.contains("December 17 [1]."));
         assert!(!html.contains("[1] [1]"));
         assert!(html.contains("Record of the Year [3] and [3] [4]."));
+    }
+
+    #[test]
+    fn thin_radio_programme_parses_on_air_queue_and_speech_state() {
+        let raw = br#"{"version":41,"sheet_epoch":0,"generated_at":"2026-12-20T05:00:00Z","on_air":{"id":"d-s1","kind":"story","state":"on_air","title":"On air story","caption":"Caption one","est_seconds":42.9,"updated_at":"2026-12-20T04:30:00Z","speech_url":"/api/autoradio/thin/speech/d-s1","source":{"ref":"pub:x@v1","label":"Autopaper"}},"queue":[{"id":"d-s2","kind":"clip","state":"ahead","title":"Clip two","caption":"Caption two","est_seconds":90,"speech_url":"/api/autoradio/thin/speech/d-s2"},{"id":"d-s3","kind":"story","state":"ahead","title":"Story three","caption":"","est_seconds":120}],"queue_total":40,"speech":{"available":true,"format":"wav"}}"#;
+        let programme = parse_radio_programme(raw).expect("programme");
+        assert_eq!(programme.queue_total, 40);
+        assert!(programme.speech_available);
+        let on_air = programme.on_air.expect("on air");
+        assert_eq!(on_air.title, "On air story");
+        assert_eq!(on_air.est_seconds, 42);
+        assert_eq!(on_air.source_label, "Autopaper");
+        assert_eq!(
+            on_air.speech_url.as_deref(),
+            Some("https://choir.news/api/autoradio/thin/speech/d-s1")
+        );
+        assert_eq!(programme.queue.len(), 2);
+        assert_eq!(programme.queue[1].title, "Story three");
+        assert!(programme.queue[1].speech_url.is_none());
     }
 
     #[test]

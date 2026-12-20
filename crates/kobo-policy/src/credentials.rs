@@ -705,12 +705,26 @@ fn choir_credential_allowed(credential: &Credential, url: &str, usage: Credentia
                     && path.len() > "/api/texture/documents/".len())
                 || (path.starts_with("/api/texture/revisions/")
                     && path.len() > "/api/texture/revisions/".len())
+                || path == "/api/autoradio/thin/programme"
+                || path == "/api/autoradio/thin/queue"
+                || thin_speech_path(path)
         }
         // The one write the app needs is the computer's existing PDF/text
         // projection, which creates a Texture document for one file path.
         CredentialUse::Post => path == "/api/texture/files/open",
         CredentialUse::Put | CredentialUse::Patch => false,
     }
+}
+
+fn thin_speech_path(path: &str) -> bool {
+    let Some(id) = path.strip_prefix("/api/autoradio/thin/speech/") else {
+        return false;
+    };
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
 }
 
 fn parsed_path(url: &str) -> Option<String> {
@@ -811,6 +825,36 @@ mod tests {
         AUDIOBOOK_VOICES,
     };
     use kobo_protocol::{Credential, CredentialUse};
+
+    #[test]
+    fn choir_key_reaches_thin_autoradio_routes_only() {
+        let key = Credential::bearer("choir");
+        for url in [
+            "https://choir.news/api/autoradio/thin/programme",
+            "https://choir.news/api/autoradio/thin/programme?ahead=12&recent=3",
+            "https://choir.news/api/autoradio/thin/queue?limit=12&after=d-s12",
+            "https://choir.news/api/autoradio/thin/speech/d-s1",
+            "https://choir.news/api/autoradio/thin/speech/entry_1.a-b",
+        ] {
+            assert!(allowed("choir", &key, url, CredentialUse::Fetch), "{url}");
+        }
+        for url in [
+            "https://choir.news/api/autoradio/thin/speech/",
+            "https://choir.news/api/autoradio/thin/speech/../x",
+            "https://choir.news/api/autoradio/thin/speech/bad%2fid",
+            "https://choir.news/api/autoradio/thin/other",
+            "https://choir.news/api/autoradio/programme",
+            "https://evil.example/api/autoradio/thin/programme",
+        ] {
+            assert!(!allowed("choir", &key, url, CredentialUse::Fetch), "{url}");
+        }
+        assert!(!allowed(
+            "choir",
+            &key,
+            "https://choir.news/api/autoradio/thin/programme",
+            CredentialUse::Post
+        ));
+    }
 
     #[test]
     fn shared_install_handler_acknowledges_only_durable_authorized_writes() {
