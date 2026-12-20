@@ -112,6 +112,7 @@ SHA-256: e7e0523d8db0328b22ebff5c98bd721c94e295122771c0538414898a06ef8ebf
 /// the artifact check in `build_package` both exist to keep it shipped.
 const INSTALLED_PACKAGES: &[(&str, Option<&str>)] = &[
     ("kobod", Some("device-write")),
+    ("kobo-a0", None),
     ("kobo-launcher", None),
     ("kobo-audiobook", None),
     ("kobo-terminal", None),
@@ -283,10 +284,10 @@ fi
 # log, where beginning it again would wipe that.
 if [ \"${KOBOD_UPDATE_SETTLED:-}\" = 1 ]; then
   KOBO_PRESENT_UNLOCK=OWNER_ATTENDED_PANEL_SESSION \\
-    exec \"$root/bin/kobod\" --present \"$root/bin/kobo-launcher\" >> /mnt/onboard/kobod.txt 2>&1
+    exec \"$root/bin/kobod\" --present \"$root/bin/kobo-a0\" >> /mnt/onboard/kobod.txt 2>&1
 fi
 KOBO_PRESENT_UNLOCK=OWNER_ATTENDED_PANEL_SESSION \\
-  exec \"$root/bin/kobod\" --present \"$root/bin/kobo-launcher\" > /mnt/onboard/kobod.txt 2>&1
+  exec \"$root/bin/kobod\" --present \"$root/bin/kobo-a0\" > /mnt/onboard/kobod.txt 2>&1
 ";
 
 /// Shipped inside the package, because the thing an owner most needs to find

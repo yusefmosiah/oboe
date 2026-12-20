@@ -4,6 +4,7 @@
       "id": "reading",
       "title": "Reading and listening",
       "apps": [
+        "a0",
         "arxiv",
         "audiobook",
         "brief",
@@ -82,6 +83,7 @@
     }
   ],
   "shots": {
+    "a0": [],
     "arxiv": [
       {
         "name": "arxiv.png",

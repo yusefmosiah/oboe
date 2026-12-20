@@ -90,6 +90,7 @@ const screenshots = {
 // package and force all 45 apps to publish a new version for a line of text
 // that only the website draws.
 const categories = {
+  a0: "Reading",
   arxiv: "Reading",
   audiobook: "Audio",
   backgammon: "Games",

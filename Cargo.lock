@@ -945,6 +945,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kobo-a0"
+version = "0.3.73"
+dependencies = [
+ "kobo-sdk",
+]
+
+[[package]]
 name = "kobo-abi"
 version = "0.3.73"
 dependencies = [

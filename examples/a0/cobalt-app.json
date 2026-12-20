@@ -1,0 +1,13 @@
+{
+  "id": "a0",
+  "display_name": "Autoradio 0",
+  "short_label": "A0",
+  "summary": "The mobile Autoradio UX on Kobo: one bar, viewpoints as Textures in Exact, a prompt chatbox and dual voice modes.",
+  "version": "0.1.0",
+  "release_notes": "First local build: Simplex menu of viewpoints, chatbox prompt bar, dual voice modes, and explicit in-page back navigation.",
+  "glyph": "app",
+  "capabilities": [
+    "network",
+    "frontlight-control"
+  ]
+}

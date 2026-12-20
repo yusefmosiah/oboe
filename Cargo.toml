@@ -46,6 +46,7 @@ members = [
     "crates/kobo-zstory",
     "crates/kobod",
     "examples/brief",
+    "examples/a0",
     "examples/audiobook",
     "examples/chat",
     "examples/rss",

@@ -1,0 +1,17 @@
+[package]
+name = "kobo-a0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "kobo-a0"
+path = "src/main.rs"
+
+[dependencies]
+kobo-sdk = { path = "../../crates/kobo-sdk" }
+
+[lints]
+workspace = true
