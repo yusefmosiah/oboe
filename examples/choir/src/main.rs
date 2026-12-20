@@ -758,21 +758,52 @@ fn sup_label(inner: &str) -> Option<String> {
     (!label.is_empty()).then(|| label.to_owned())
 }
 
+fn blank_between(input: &str) -> bool {
+    let mut rest = input;
+    loop {
+        let trimmed = rest.trim_start_matches(char::is_whitespace);
+        if let Some(after) = trimmed.strip_prefix("&nbsp;") {
+            rest = after;
+        } else if let Some(after) = trimmed.strip_prefix("&#160;") {
+            rest = after;
+        } else {
+            return trimmed.is_empty();
+        }
+    }
+}
+
 fn rewrite_source_refs(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
+    let mut last_marker: Option<String> = None;
     while let Some(pos) = rest.find("<a ") {
         let after = &rest[pos..];
         let Some(tag_len) = after.find('>').map(|end| end + 1) else {
             break;
         };
         let tag = &after[..tag_len];
+        let prefix = &rest[..pos];
+        if !blank_between(prefix) {
+            last_marker = None;
+        }
         if tag.contains("texture-source-ref") {
             if let Some(close) = after[tag_len..].find("</a>") {
                 let inner = &after[tag_len..tag_len + close];
                 let label = sup_label(inner).unwrap_or_else(|| "[source]".to_owned());
-                out.push_str(&rest[..pos]);
-                out.push_str(&label);
+                let marker = label.starts_with('[') && label.ends_with(']');
+                out.push_str(prefix);
+                if marker && last_marker.as_deref() == Some(label.as_str()) {
+                    while out.ends_with(char::is_whitespace) {
+                        out.pop();
+                    }
+                } else {
+                    out.push_str(&label);
+                    if marker {
+                        last_marker = Some(label);
+                    } else {
+                        last_marker = None;
+                    }
+                }
                 rest = &after[tag_len + close + "</a>".len()..];
                 continue;
             }
@@ -2649,6 +2680,15 @@ mod tests {
         assert_eq!(sources[0].url, "https://example.com/a?x=1&y=2");
         assert_eq!(sources[0].snapshot, "Captured \"quote\" here.");
         assert_eq!(url_host(&sources[0].url), "example.com");
+    }
+
+    #[test]
+    fn adjacent_identical_citation_markers_collapse() {
+        let raw = r##"<html><body><article><p>December 17 <a class="texture-source-ref" href="#source-src_1" data-source-id="src_1"><sup>[1]</sup></a> <a class="texture-source-ref" href="#source-src_1" data-source-id="src_1"><sup>[1]</sup></a>.</p><p>Record of the Year <a class="texture-source-ref" href="#source-src_3" data-source-id="src_3"><sup>[3]</sup></a> <a class="texture-source-ref" href="#source-src_3" data-source-id="src_3"><sup>[3]</sup></a> and <a class="texture-source-ref" href="#source-src_3" data-source-id="src_3"><sup>[3]</sup></a> <a class="texture-source-ref" href="#source-src_4" data-source-id="src_4"><sup>[4]</sup></a>.</p></article></body></html>"##;
+        let (html, _) = parse_story_document(raw);
+        assert!(html.contains("December 17 [1]."));
+        assert!(!html.contains("[1] [1]"));
+        assert!(html.contains("Record of the Year [3] and [3] [4]."));
     }
 
     #[test]
