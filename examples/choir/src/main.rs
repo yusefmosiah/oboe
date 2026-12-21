@@ -38,6 +38,8 @@ const NEWSPAPER_NEXT: &str = "newspaper-next";
 const NEWSPAPER_STORIES: &str = "newspaper-stories";
 const NEWSPAPER_RELATED: &str = "newspaper-related";
 const NEWSPAPER_RADIO: &str = "newspaper-radio";
+const SWIPE_LEFT_ACTION: &str = "kobod.swipe-left";
+const SWIPE_RIGHT_ACTION: &str = "kobod.swipe-right";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum View {
@@ -761,7 +763,6 @@ fn newspaper_bar() -> [(String, String, Glyph); 5] {
             "Prev".to_owned(),
             Glyph::Previous,
         ),
-        (NEWSPAPER_NEXT.to_owned(), "Next".to_owned(), Glyph::Next),
         (
             NEWSPAPER_STORIES.to_owned(),
             "Stories".to_owned(),
@@ -777,6 +778,7 @@ fn newspaper_bar() -> [(String, String, Glyph); 5] {
             "Radio".to_owned(),
             Glyph::Headphones,
         ),
+        (NEWSPAPER_NEXT.to_owned(), "Next".to_owned(), Glyph::Next),
     ]
 }
 
@@ -1498,6 +1500,54 @@ impl Choir {
         self.start_story(context, route, title, meta, None);
     }
 
+    fn newspaper_step(&mut self, context: &mut Context, forward: bool) {
+        let can_page = if forward {
+            self.book.reader().is_some_and(Reader::can_go_forward)
+        } else {
+            self.book.reader().is_some_and(Reader::can_go_back)
+        };
+        let reader_action = if forward {
+            kobo_read::action::FORWARD
+        } else {
+            kobo_read::action::BACK
+        };
+        if can_page {
+            let _ = self.book.act(context, action_id(reader_action));
+        } else if !self.open_adjacent_story(context, forward) {
+            let _ = self.book.act(context, action_id(reader_action));
+        }
+        self.show(context);
+    }
+
+    fn leave_source(&mut self, context: &mut Context) {
+        if self.source_from_article {
+            self.source_from_article = false;
+            self.source_index = None;
+            self.view = self.source_return_view;
+        } else {
+            self.view = View::Related;
+            self.combined_sources_tab = true;
+            self.source_index = None;
+        }
+        self.show(context);
+    }
+
+    fn handle_swipe(&mut self, context: &mut Context, right: bool) {
+        if self.view == View::Source {
+            // Both directions return from a source sheet: the natural
+            // edge-back is left-to-right (finger moving right), and the
+            // opposite direction is accepted while the owner confirms which
+            // one they prefer on a source detail page.
+            self.leave_source(context);
+            return;
+        }
+        if self.book_open && self.newspaper_open && self.view == View::Article {
+            // Natural page turns: finger right-to-left goes forward; finger
+            // left-to-right goes back.
+            self.newspaper_step(context, !right);
+        }
+    }
+
     fn open_adjacent_story(&mut self, context: &mut Context, forward: bool) -> bool {
         self.cancel_related_task(context);
         if self.task.is_some() {
@@ -1940,7 +1990,7 @@ impl Choir {
         if self.newspaper_open {
             return self
                 .book
-                .newspaper_screen(&title, &newspaper_bar(), Some(2));
+                .newspaper_screen(&title, &newspaper_bar(), Some(1));
         }
         let mut screen = self.book.screen(&title)?;
         if self.reading_route.is_some() {
@@ -2544,18 +2594,18 @@ impl KoboApp for Choir {
             return;
         }
 
+        if action == action_id(SWIPE_LEFT_ACTION) {
+            self.handle_swipe(context, false);
+            return;
+        }
+        if action == action_id(SWIPE_RIGHT_ACTION) {
+            self.handle_swipe(context, true);
+            return;
+        }
+
         if self.view == View::Source {
             if action == ActionId::BACK || action == action_id("back-to-source-list") {
-                if self.source_from_article {
-                    self.source_from_article = false;
-                    self.source_index = None;
-                    self.view = self.source_return_view;
-                } else {
-                    self.view = View::Related;
-                    self.combined_sources_tab = true;
-                    self.source_index = None;
-                }
-                self.show(context);
+                self.leave_source(context);
                 return;
             }
             if action == action_id(PREVIOUS) {
@@ -2670,27 +2720,11 @@ impl KoboApp for Choir {
                     return;
                 }
                 if action == action_id(NEWSPAPER_PREV) {
-                    let can_page = self.book.reader().is_some_and(Reader::can_go_back);
-                    if can_page {
-                        let _ = self.book.act(context, action_id(kobo_read::action::BACK));
-                    } else if !self.open_adjacent_story(context, false) {
-                        let _ = self.book.act(context, action_id(kobo_read::action::BACK));
-                    }
-                    self.show(context);
+                    self.newspaper_step(context, false);
                     return;
                 }
                 if action == action_id(NEWSPAPER_NEXT) {
-                    let can_page = self.book.reader().is_some_and(Reader::can_go_forward);
-                    if can_page {
-                        let _ = self
-                            .book
-                            .act(context, action_id(kobo_read::action::FORWARD));
-                    } else if !self.open_adjacent_story(context, true) {
-                        let _ = self
-                            .book
-                            .act(context, action_id(kobo_read::action::FORWARD));
-                    }
-                    self.show(context);
+                    self.newspaper_step(context, true);
                     return;
                 }
                 if action == action_id(NEWSPAPER_STORIES) {
@@ -3541,10 +3575,10 @@ mod tests {
             labels,
             [
                 (NEWSPAPER_PREV, "Prev"),
-                (NEWSPAPER_NEXT, "Next"),
                 (NEWSPAPER_STORIES, "Stories"),
                 (NEWSPAPER_RELATED, "Related"),
                 (NEWSPAPER_RADIO, "Radio"),
+                (NEWSPAPER_NEXT, "Next"),
             ]
         );
     }
@@ -3594,8 +3628,55 @@ mod tests {
         assert!(screen.page_turns.is_none());
         let nav = screen.nav_bar.as_ref().expect("persistent bar");
         assert_eq!(nav.destinations.len(), 5);
-        assert_eq!(nav.selected, Some(2));
+        assert_eq!(nav.selected, Some(1));
         assert!(screen.validate(&CLARA_BW_METRICS).is_empty());
+    }
+
+    #[test]
+    fn source_sheet_horizontal_swipes_return_to_the_article() {
+        for swipe in [SWIPE_LEFT_ACTION, SWIPE_RIGHT_ACTION] {
+            let mut app = Choir::default();
+            let mut context = Context::default();
+            app.view = View::Source;
+            app.book_open = true;
+            app.newspaper_open = true;
+            app.reading_route = Some("/pub/texture/story".into());
+            app.reading_title = Some("A story".into());
+            app.source_from_article = true;
+            app.source_return_view = View::Article;
+            app.source_index = Some(0);
+            app.on_action(&mut context, action_id(swipe));
+            assert_eq!(
+                app.view,
+                View::Article,
+                "{swipe} should return to the article"
+            );
+            assert!(!app.source_from_article);
+            assert!(app.source_index.is_none());
+        }
+    }
+
+    #[test]
+    fn article_horizontal_swipes_turn_pages() {
+        let mut app = Choir::default();
+        let mut context = Context::default();
+        let paragraph = "A long paragraph for paging across the newspaper page. ".repeat(28);
+        let raw = format!(
+            "<html><body><article><h1>Long story</h1><p>{paragraph}</p><p>{paragraph}</p><p>{paragraph}</p></article></body></html>"
+        );
+        let (html, sources) = parse_story_document(&raw);
+        app.open_newspaper_bytes(&mut context, "story.html", html.as_bytes(), "Long story");
+        app.story_sources = sources;
+        app.reading_route = Some("/pub/texture/long".into());
+        app.reading_title = Some("Long story".into());
+        app.view = View::Article;
+        let pages = app.book.reader().expect("reader").page_count();
+        assert!(pages > 1, "the test story needs more than one page");
+        assert_eq!(app.book.reader().expect("reader").page_number(), 1);
+        app.on_action(&mut context, action_id(SWIPE_LEFT_ACTION));
+        assert_eq!(app.book.reader().expect("reader").page_number(), 2);
+        app.on_action(&mut context, action_id(SWIPE_RIGHT_ACTION));
+        assert_eq!(app.book.reader().expect("reader").page_number(), 1);
     }
 
     #[test]

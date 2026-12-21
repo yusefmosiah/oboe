@@ -61,6 +61,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Action names the runtime reserves for horizontal swipes. They travel as an
+/// ordinary `Action` frame, so the wire protocol does not change; applications
+/// that do not know them ignore them.
+const SWIPE_LEFT_ACTION: &str = "kobod.swipe-left";
+const SWIPE_RIGHT_ACTION: &str = "kobod.swipe-right";
+
 const COBALT_ROOT: &str = "/mnt/onboard/.adds/cobalt";
 /// Where notices arrive and are kept, under [`COBALT_ROOT`]. See
 /// [`kobod::notices`].
@@ -4186,6 +4192,7 @@ fn host_applications(
         // When and where the finger landed, for telling a tap from a hold.
         let gesture_started = Instant::now();
         let mut holds = kobo_hal::gesture::HoldTracker::default();
+        let mut swipes = kobo_hal::gesture::SwipeTracker::default();
         // Updates the background checker found, held until the panel has been
         // quiet long enough to apply them. A newer report replaces an older
         // one outright: the newer one was computed against newer facts.
@@ -5528,10 +5535,10 @@ fn host_applications(
                     // hold costs nothing until it has happened: no timer, no
                     // wake, and no gesture that fires while the finger is
                     // still down and cannot be taken back.
-                    let held = holds.observe(
-                        event,
-                        u64::try_from(gesture_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    );
+                    let elapsed =
+                        u64::try_from(gesture_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let held = holds.observe(event, elapsed);
+                    let swipe = swipes.observe(event, elapsed);
                     let orientation = apps[index].orientation;
                     let protocol = apps[index].protocol;
                     let top_bar = apps[index].top_bar;
@@ -5552,6 +5559,24 @@ fn host_applications(
                             &chrome,
                             landscape_turn,
                         )?
+                    } else if let Some(swipe) = swipe.filter(|_| !held && screen.is_some()) {
+                        let (name, label) = match swipe {
+                            kobo_hal::gesture::Swipe::Left => (SWIPE_LEFT_ACTION, "swipe-left"),
+                            kobo_hal::gesture::Swipe::Right => (SWIPE_RIGHT_ACTION, "swipe-right"),
+                        };
+                        println!("{label}");
+                        hand_to(
+                            &mut apps[index].stream,
+                            "the application in front",
+                            &Frame {
+                                version: protocol,
+                                request_id: 0,
+                                message: Message::Action {
+                                    action: ActionId::from_name(name),
+                                },
+                            },
+                        );
+                        Tap::Handled
                     } else {
                         deliver_touch(
                             &mut apps[index].stream,
