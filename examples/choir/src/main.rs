@@ -7,7 +7,7 @@
 
 use kobo_bookview::{BookView, Step};
 use kobo_json::Value;
-use kobo_read::{Memory, Outcome};
+use kobo_read::{Memory, Outcome, Reader};
 use kobo_sdk::credentials::{CredentialEvent, CredentialSetup};
 use kobo_sdk::{
     action_id, ActionId, BannerLevel, BarAction, Context, Credential, DeviceRequest, DeviceResult,
@@ -33,6 +33,11 @@ const REFRESH: &str = "refresh";
 const PREVIOUS: &str = "previous";
 const NEXT: &str = "next";
 const RELATED_LIMIT: usize = 6;
+const NEWSPAPER_PREV: &str = "newspaper-prev";
+const NEWSPAPER_NEXT: &str = "newspaper-next";
+const NEWSPAPER_STORIES: &str = "newspaper-stories";
+const NEWSPAPER_RELATED: &str = "newspaper-related";
+const NEWSPAPER_RADIO: &str = "newspaper-radio";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum View {
@@ -43,6 +48,7 @@ enum View {
     Files,
     Inbox,
     Radio,
+    Article,
     Related,
     Source,
 }
@@ -138,6 +144,16 @@ struct Source {
     title: String,
     url: String,
     snapshot: String,
+    /// A cited Autopaper story at this source, when the export names one.
+    route: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ReadingPoint {
+    route: String,
+    title: String,
+    meta: StoryMeta,
+    page: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -233,6 +249,7 @@ enum Awaiting {
         route: String,
         title: String,
         meta: StoryMeta,
+        restore_page: Option<usize>,
     },
     Related {
         route: String,
@@ -299,6 +316,12 @@ struct Choir {
     opening: Option<String>,
     reading_title: Option<String>,
     reading_route: Option<String>,
+    reading_meta: StoryMeta,
+    reading_stack: Vec<ReadingPoint>,
+    newspaper_open: bool,
+    source_from_article: bool,
+    source_return_view: View,
+    view_before_radio: View,
     story_sources: Vec<Source>,
     view_before_related: View,
     radio: Option<RadioProgramme>,
@@ -347,6 +370,12 @@ impl Default for Choir {
             opening: None,
             reading_title: None,
             reading_route: None,
+            reading_meta: StoryMeta::default(),
+            reading_stack: Vec::new(),
+            newspaper_open: false,
+            source_from_article: false,
+            source_return_view: View::Article,
+            view_before_radio: View::Home,
             story_sources: Vec::new(),
             view_before_related: View::Home,
             radio: None,
@@ -610,6 +639,9 @@ fn parse_sources(section_html: &str) -> Vec<Source> {
             })
             .unwrap_or_default();
         if !title.is_empty() || !snapshot.is_empty() || !url.is_empty() {
+            let route = attr(tag, "data-route")
+                .and_then(|value| story_route_from_target(&value))
+                .or_else(|| story_route_from_target(&url));
             sources.push(Source {
                 id,
                 title: if title.is_empty() {
@@ -619,6 +651,7 @@ fn parse_sources(section_html: &str) -> Vec<Source> {
                 },
                 url,
                 snapshot,
+                route,
             });
         }
         rest = &after[inner_start + li_end + "</li>".len()..];
@@ -646,7 +679,34 @@ fn parse_story_document(html: &str) -> (String, Vec<Source>) {
             body = without;
         }
     }
+    apply_source_ref_routes(&body, &mut sources);
     (rewrite_source_refs(&body), sources)
+}
+
+fn apply_source_ref_routes(body: &str, sources: &mut [Source]) {
+    let mut rest = body;
+    while let Some(pos) = rest.find("<a ") {
+        let after = &rest[pos..];
+        let Some(tag_len) = after.find('>').map(|end| end + 1) else {
+            break;
+        };
+        let tag = &after[..tag_len];
+        if tag.contains("texture-source-ref") {
+            let id = attr(tag, "data-source-id").or_else(|| {
+                attr(tag, "href").and_then(|href| href.strip_prefix("#source-").map(str::to_owned))
+            });
+            let route = attr(tag, "data-route").and_then(|value| story_route_from_target(&value));
+            if let (Some(id), Some(route)) = (id, route) {
+                if let Some(source) = sources
+                    .iter_mut()
+                    .find(|source| source.id == id && source.route.is_none())
+                {
+                    source.route = Some(route);
+                }
+            }
+        }
+        rest = &after[tag_len..];
+    }
 }
 
 fn story_meta_html(meta: &StoryMeta, catalogue: &[Section]) -> String {
@@ -688,6 +748,60 @@ fn url_host(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
     host.trim_start_matches("www.").to_owned()
+}
+
+/// The Autopaper story route a link target names, when it stays on Choir.
+///
+/// A bare `/...` route, or the same path on `choir.news`, is a story; an
+/// off-site URL, an API path and a fragment are not.
+fn newspaper_bar() -> [(String, String, Glyph); 5] {
+    [
+        (
+            NEWSPAPER_PREV.to_owned(),
+            "Prev".to_owned(),
+            Glyph::Previous,
+        ),
+        (NEWSPAPER_NEXT.to_owned(), "Next".to_owned(), Glyph::Next),
+        (
+            NEWSPAPER_STORIES.to_owned(),
+            "Stories".to_owned(),
+            Glyph::News,
+        ),
+        (
+            NEWSPAPER_RELATED.to_owned(),
+            "Related".to_owned(),
+            Glyph::Globe,
+        ),
+        (
+            NEWSPAPER_RADIO.to_owned(),
+            "Radio".to_owned(),
+            Glyph::Headphones,
+        ),
+    ]
+}
+
+fn story_route_from_target(target: &str) -> Option<String> {
+    let target = target.trim();
+    if target.is_empty() || target.starts_with('#') {
+        return None;
+    }
+    let path = if let Some(rest) = target
+        .strip_prefix("https://choir.news")
+        .or_else(|| target.strip_prefix("http://choir.news"))
+        .or_else(|| target.strip_prefix("https://www.choir.news"))
+        .or_else(|| target.strip_prefix("http://www.choir.news"))
+    {
+        rest
+    } else if target.starts_with('/') && !target.starts_with("//") {
+        target
+    } else {
+        return None;
+    };
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    if path.is_empty() || path == "/" || !path.starts_with('/') || path.starts_with("/api/") {
+        return None;
+    }
+    Some(path.to_owned())
 }
 
 fn parse_front(bytes: &[u8]) -> Option<FrontPage> {
@@ -950,7 +1064,19 @@ fn rewrite_source_refs(input: &str) -> String {
                         out.pop();
                     }
                 } else {
-                    out.push_str(&label);
+                    let target = attr(tag, "data-source-id")
+                        .map(|id| format!("#source-{id}"))
+                        .or_else(|| {
+                            attr(tag, "href")
+                                .map(|href| href.trim().to_owned())
+                                .filter(|href| !href.is_empty())
+                        })
+                        .unwrap_or_else(|| "#source".to_owned());
+                    out.push_str(&format!(
+                        "<a href=\"{}\">{}</a>",
+                        html_escape(&target),
+                        html_escape(&label)
+                    ));
                     if marker {
                         last_marker = Some(label);
                     } else {
@@ -961,7 +1087,24 @@ fn rewrite_source_refs(input: &str) -> String {
                 continue;
             }
         }
-        out.push_str(&rest[..pos + tag_len]);
+        let mut opening = tag.to_owned();
+        if tag.contains("texture-story-ref") {
+            if let Some(route) = attr(tag, "data-route") {
+                if let Some(href) = attr(tag, "href") {
+                    opening = tag.replacen(
+                        &format!("href=\"{href}\""),
+                        &format!("href=\"{}\"", html_escape(&route)),
+                        1,
+                    );
+                } else if opening.ends_with('>') {
+                    let end = opening.len() - 1;
+                    opening.insert_str(end, &format!(" href=\"{}\"", html_escape(&route)));
+                }
+            }
+        }
+        last_marker = None;
+        out.push_str(&rest[..pos]);
+        out.push_str(&opening);
         rest = &after[tag_len..];
     }
     out.push_str(rest);
@@ -1275,7 +1418,33 @@ impl Choir {
                 self.view = View::Paper;
                 self.start_front(context);
             }
-            View::Home | View::Related | View::Source => {}
+            View::Home | View::Article | View::Related | View::Source => {}
+        }
+    }
+
+    fn push_reading_point(&mut self) {
+        if !self.newspaper_open {
+            return;
+        }
+        let Some(route) = self.reading_route.clone() else {
+            return;
+        };
+        let Some(title) = self.reading_title.clone() else {
+            return;
+        };
+        let page = self
+            .book
+            .reader()
+            .map(|reader| reader.page_number().saturating_sub(1))
+            .unwrap_or(0);
+        self.reading_stack.push(ReadingPoint {
+            route,
+            title,
+            meta: self.reading_meta.clone(),
+            page,
+        });
+        if self.reading_stack.len() > 32 {
+            self.reading_stack.remove(0);
         }
     }
 
@@ -1283,22 +1452,92 @@ impl Choir {
         let Some(story) = self.paper.get(index).cloned() else {
             return;
         };
-        self.open_story_route(context, story.route, story.title, story.meta);
+        if self.book_open
+            && self.newspaper_open
+            && self.reading_route.as_deref() == Some(story.route.as_str())
+        {
+            self.view = View::Article;
+            self.trouble = None;
+            self.show(context);
+            return;
+        }
+        self.cancel_related_task(context);
+        if self.task.is_some() {
+            return;
+        }
+        self.reading_stack.clear();
+        self.start_story(context, story.route, story.title, story.meta, None);
+        self.show(context);
     }
 
-    fn open_story_route(
+    fn cancel_related_task(&mut self, context: &mut Context) {
+        if matches!(
+            self.task.as_ref().map(|(_, awaiting)| awaiting),
+            Some(Awaiting::Related { .. })
+        ) {
+            if let Some((task, _)) = self.task.take() {
+                context.cancel(task);
+            }
+        }
+    }
+
+    fn open_linked_story(
         &mut self,
         context: &mut Context,
         route: String,
         title: String,
         meta: StoryMeta,
     ) {
+        self.cancel_related_task(context);
+        if self.task.is_some() {
+            return;
+        }
+        self.push_reading_point();
+        self.source_from_article = false;
+        self.source_index = None;
+        self.start_story(context, route, title, meta, None);
+    }
+
+    fn open_adjacent_story(&mut self, context: &mut Context, forward: bool) -> bool {
+        self.cancel_related_task(context);
+        if self.task.is_some() {
+            return false;
+        }
+        let Some(route) = self.reading_route.clone() else {
+            return false;
+        };
+        let Some(index) = self.paper.iter().position(|story| story.route == route) else {
+            return false;
+        };
+        let next = if forward {
+            index.checked_add(1)
+        } else {
+            index.checked_sub(1)
+        };
+        let Some(story) = next.and_then(|index| self.paper.get(index).cloned()) else {
+            return false;
+        };
+        self.push_reading_point();
+        self.start_story(context, story.route, story.title, story.meta, None);
+        true
+    }
+
+    fn start_story(
+        &mut self,
+        context: &mut Context,
+        route: String,
+        title: String,
+        meta: StoryMeta,
+        restore_page: Option<usize>,
+    ) {
+        self.cancel_related_task(context);
         if self.task.is_some() {
             return;
         }
         if self.book_open {
             self.book.close(context);
             self.book_open = false;
+            self.newspaper_open = false;
         }
         let url = format!(
             "{BASE}/api/platform/publications/export?route={}&format=html&raw=1",
@@ -1311,11 +1550,41 @@ impl Choir {
                 route,
                 title: title.clone(),
                 meta,
+                restore_page,
             },
         ) {
             self.opening = Some(title);
             self.trouble = None;
         }
+    }
+
+    fn open_newspaper_link(&mut self, context: &mut Context, target: &str) {
+        if let Some(source_id) = target.strip_prefix("#source-") {
+            if let Some(index) = self
+                .story_sources
+                .iter()
+                .position(|source| source.id == source_id)
+            {
+                self.source_from_article = true;
+                self.source_return_view = self.view;
+                self.view = View::Source;
+                self.source_index = Some(index);
+                self.source_page = 0;
+            }
+            return;
+        }
+        let Some(route) = story_route_from_target(target) else {
+            return;
+        };
+        let (title, meta) = self
+            .paper
+            .iter()
+            .find(|story| story.route == route)
+            .map_or_else(
+                || (route.clone(), StoryMeta::default()),
+                |story| (story.title.clone(), story.meta.clone()),
+            );
+        self.open_linked_story(context, route, title, meta);
     }
 
     fn start_related(&mut self, context: &mut Context, route: String) {
@@ -1452,17 +1721,45 @@ impl Choir {
     }
 
     fn open_bytes(&mut self, context: &mut Context, name: &str, bytes: &[u8], title: &str) {
+        self.open_bytes_mode(context, name, bytes, title, false);
+    }
+
+    fn open_newspaper_bytes(
+        &mut self,
+        context: &mut Context,
+        name: &str,
+        bytes: &[u8],
+        title: &str,
+    ) {
+        self.open_bytes_mode(context, name, bytes, title, true);
+    }
+
+    fn open_bytes_mode(
+        &mut self,
+        context: &mut Context,
+        name: &str,
+        bytes: &[u8],
+        title: &str,
+        newspaper: bool,
+    ) {
         if self.book_open {
             self.book.close(context);
             self.book_open = false;
+            self.newspaper_open = false;
         }
         let memory = Memory::default();
         match self.book.open_bytes(context, name, bytes, memory) {
             Ok(()) => {
                 self.book_open = true;
+                self.newspaper_open = newspaper;
+                if newspaper {
+                    self.book.set_newspaper(context, true);
+                }
                 self.opening = None;
                 self.reading_title = Some(title.to_owned());
                 self.reading_route = None;
+                self.reading_meta = StoryMeta::default();
+                self.source_from_article = false;
                 self.story_sources.clear();
                 self.reset_related();
                 self.trouble = None;
@@ -1470,6 +1767,7 @@ impl Choir {
             Err(_) => {
                 self.opening = None;
                 self.reading_title = None;
+                self.newspaper_open = false;
                 self.trouble = Some(
                     "This file could not be read as a book or document. PDFs are not supported by Cobalt's reader."
                         .to_owned(),
@@ -1487,12 +1785,17 @@ impl Choir {
         }
         self.book.close(context);
         self.book_open = false;
+        self.newspaper_open = false;
         self.opening = None;
         self.reading_title = None;
         self.reading_route = None;
+        self.reading_meta = StoryMeta::default();
+        self.reading_stack.clear();
+        self.source_from_article = false;
+        self.source_index = None;
         self.story_sources.clear();
-        if matches!(self.view, View::Related | View::Source) {
-            self.view = self.view_before_related;
+        if matches!(self.view, View::Article | View::Related | View::Source) {
+            self.view = View::Paper;
         }
         self.reset_related();
         self.show(context);
@@ -1613,7 +1916,7 @@ impl Choir {
         if self.view == View::Related && self.book_open {
             return self.related_screen(context);
         }
-        if self.book_open {
+        if self.book_open && (!self.newspaper_open || self.view == View::Article) {
             let title = self.reading_title.as_deref().unwrap_or("Choir");
             if let Some(screen) = self.reading_screen(title) {
                 return screen;
@@ -1626,13 +1929,20 @@ impl Choir {
             View::Files => self.list_screen(context, Location::Computer),
             View::Inbox => self.list_screen(context, Location::Inbox),
             View::Radio => self.radio_screen(context),
+            View::Article => self.paper_screen(context),
             View::Related => self.related_screen(context),
             View::Source => self.source_screen(context),
         }
     }
 
     fn reading_screen(&self, title: &str) -> Option<Screen> {
-        let mut screen = self.book.screen(&kobo_sdk::drawable(title).into_owned())?;
+        let title = kobo_sdk::drawable(title).into_owned();
+        if self.newspaper_open {
+            return self
+                .book
+                .newspaper_screen(&title, &newspaper_bar(), Some(2));
+        }
+        let mut screen = self.book.screen(&title)?;
         if self.reading_route.is_some() {
             if let Some(bar) = screen.top_bar.as_mut() {
                 bar.actions
@@ -1798,7 +2108,7 @@ impl Choir {
             text.push_str("Captured excerpt\n\n");
             text.push_str(&source.snapshot);
         }
-        let pages = context.paginate(&text, false);
+        let pages = context.paginate(&text, source.route.is_some());
         let page = self.source_page.min(pages.len().saturating_sub(1));
         let mut screen = ScreenBuilder::new("choir-source").top_bar(format!(
             "Source {} of {}",
@@ -1815,6 +2125,9 @@ impl Choir {
                 u16::try_from(page + 1).unwrap_or(u16::MAX),
                 u16::try_from(pages.len()).unwrap_or(u16::MAX),
             );
+        }
+        if source.route.is_some() {
+            screen = screen.bottom_action(format!("source-story-{index}"), "Read story");
         }
         screen.build()
     }
@@ -2138,7 +2451,9 @@ impl Choir {
             return;
         }
         let screen = self.screen(context);
-        let own_back = self.view != View::Home || self.book_open || self.opening.is_some();
+        let article_overlay = matches!(self.view, View::Article | View::Related | View::Source);
+        let book_back = self.book_open && (!self.newspaper_open || article_overlay);
+        let own_back = self.view != View::Home || book_back || self.opening.is_some();
         context.set_screen(screen.with_own_back(own_back));
     }
 
@@ -2182,7 +2497,11 @@ impl Choir {
                 }
             }
             View::Radio => {
-                self.view = View::Home;
+                self.view = self.view_before_radio;
+                self.show(context);
+            }
+            View::Article => {
+                self.view = View::Paper;
                 self.show(context);
             }
             View::Related => {
@@ -2227,9 +2546,15 @@ impl KoboApp for Choir {
 
         if self.view == View::Source {
             if action == ActionId::BACK || action == action_id("back-to-source-list") {
-                self.view = View::Related;
-                self.combined_sources_tab = true;
-                self.source_index = None;
+                if self.source_from_article {
+                    self.source_from_article = false;
+                    self.source_index = None;
+                    self.view = self.source_return_view;
+                } else {
+                    self.view = View::Related;
+                    self.combined_sources_tab = true;
+                    self.source_index = None;
+                }
                 self.show(context);
                 return;
             }
@@ -2242,6 +2567,30 @@ impl KoboApp for Choir {
                 self.source_page = self.source_page.saturating_add(1);
                 self.show(context);
                 return;
+            }
+            if let Some(index) = self.source_index {
+                if action == action_id(&format!("source-story-{index}")) {
+                    if let Some(route) = self
+                        .story_sources
+                        .get(index)
+                        .and_then(|source| source.route.clone())
+                    {
+                        let title = self
+                            .story_sources
+                            .get(index)
+                            .map(|source| source.title.clone())
+                            .unwrap_or_else(|| route.clone());
+                        let meta = self
+                            .paper
+                            .iter()
+                            .find(|story| story.route == route)
+                            .map(|story| story.meta.clone())
+                            .unwrap_or_default();
+                        self.open_linked_story(context, route, title, meta);
+                        self.show(context);
+                    }
+                    return;
+                }
             }
             return;
         }
@@ -2294,6 +2643,7 @@ impl KoboApp for Choir {
                     if action == action_id(&format!("source-{index}")) {
                         self.source_index = Some(index);
                         self.source_page = 0;
+                        self.source_from_article = false;
                         self.view = View::Source;
                         self.show(context);
                         return;
@@ -2304,8 +2654,7 @@ impl KoboApp for Choir {
             for index in 0..self.related.len() {
                 if action == action_id(&format!("related-{index}")) {
                     let item = self.related[index].clone();
-                    self.view = self.view_before_related;
-                    self.open_story_route(context, item.route, item.title, item.meta);
+                    self.open_linked_story(context, item.route, item.title, item.meta);
                     self.show(context);
                     return;
                 }
@@ -2313,7 +2662,57 @@ impl KoboApp for Choir {
             return;
         }
 
-        if self.book_open {
+        if self.book_open && (!self.newspaper_open || self.view == View::Article) {
+            if self.newspaper_open {
+                if let Some(target) = self.book.link_target(action).map(str::to_owned) {
+                    self.open_newspaper_link(context, &target);
+                    self.show(context);
+                    return;
+                }
+                if action == action_id(NEWSPAPER_PREV) {
+                    let can_page = self.book.reader().is_some_and(Reader::can_go_back);
+                    if can_page {
+                        let _ = self.book.act(context, action_id(kobo_read::action::BACK));
+                    } else if !self.open_adjacent_story(context, false) {
+                        let _ = self.book.act(context, action_id(kobo_read::action::BACK));
+                    }
+                    self.show(context);
+                    return;
+                }
+                if action == action_id(NEWSPAPER_NEXT) {
+                    let can_page = self.book.reader().is_some_and(Reader::can_go_forward);
+                    if can_page {
+                        let _ = self
+                            .book
+                            .act(context, action_id(kobo_read::action::FORWARD));
+                    } else if !self.open_adjacent_story(context, true) {
+                        let _ = self
+                            .book
+                            .act(context, action_id(kobo_read::action::FORWARD));
+                    }
+                    self.show(context);
+                    return;
+                }
+                if action == action_id(NEWSPAPER_STORIES) {
+                    self.view = View::Paper;
+                    self.show(context);
+                    return;
+                }
+                if action == action_id(NEWSPAPER_RELATED) {
+                    self.open_related(context);
+                    return;
+                }
+                if action == action_id(NEWSPAPER_RADIO) {
+                    self.view_before_radio = self.view;
+                    self.view = View::Radio;
+                    self.cancel_related_task(context);
+                    if !self.radio_loaded {
+                        self.start_radio(context);
+                    }
+                    self.show(context);
+                    return;
+                }
+            }
             if let Some(outcome) = self.book.act(context, action) {
                 match outcome {
                     Outcome::Close => {
@@ -2347,6 +2746,19 @@ impl KoboApp for Choir {
                 return;
             }
             if action == ActionId::BACK {
+                if self.newspaper_open {
+                    if let Some(point) = self.reading_stack.pop() {
+                        self.start_story(
+                            context,
+                            point.route,
+                            point.title,
+                            point.meta,
+                            Some(point.page),
+                        );
+                        self.show(context);
+                        return;
+                    }
+                }
                 self.close_reading(context);
                 return;
             }
@@ -2381,8 +2793,10 @@ impl KoboApp for Choir {
                 self.show(context);
             }
             a if a == action_id("radio") => {
+                self.view_before_radio = self.view;
                 self.view = View::Radio;
                 self.trouble = None;
+                self.cancel_related_task(context);
                 if !self.radio_loaded {
                     self.start_radio(context);
                 }
@@ -2433,7 +2847,7 @@ impl KoboApp for Choir {
                         self.list_page = self.list_page.saturating_sub(1);
                     }
                     View::Radio => self.radio_page = self.radio_page.saturating_sub(1),
-                    View::Home | View::Sections | View::Related | View::Source => {}
+                    View::Home | View::Sections | View::Article | View::Related | View::Source => {}
                 }
                 self.show(context);
             }
@@ -2452,7 +2866,7 @@ impl KoboApp for Choir {
                         self.list_page = self.list_page.saturating_add(1);
                     }
                     View::Radio => self.radio_page = self.radio_page.saturating_add(1),
-                    View::Home | View::Sections | View::Related | View::Source => {}
+                    View::Home | View::Sections | View::Article | View::Related | View::Source => {}
                 }
                 self.show(context);
             }
@@ -2624,16 +3038,30 @@ impl KoboApp for Choir {
                     self.paper_advance_after_load = false;
                 }
             },
-            Awaiting::Story { route, title, meta } => match outcome {
+            Awaiting::Story {
+                route,
+                title,
+                meta,
+                restore_page,
+            } => match outcome {
                 TaskOutcome::Completed(bytes) => {
                     let raw = String::from_utf8_lossy(&bytes);
                     let (html, sources) = parse_story_document(&raw);
                     let html = inject_story_meta(&html, &meta, &self.sections);
-                    self.open_bytes(context, "story.html", html.as_bytes(), &title);
+                    self.open_newspaper_bytes(context, "story.html", html.as_bytes(), &title);
                     if self.book_open {
                         self.story_sources = sources;
                         self.reading_route = Some(route.clone());
+                        self.reading_meta = meta;
+                        self.view = View::Article;
+                        self.source_from_article = false;
+                        self.source_index = None;
                         self.related_route = Some(route.clone());
+                        if let Some(page) = restore_page {
+                            if let Some(reader) = self.book.reader_mut() {
+                                reader.set_page(page);
+                            }
+                        }
                         self.start_related(context, route);
                     }
                 }
@@ -2978,6 +3406,7 @@ impl KoboApp for Choir {
                     | View::Paper
                     | View::Sections
                     | View::Radio
+                    | View::Article
                     | View::Related
                     | View::Source => {}
                 }
@@ -3044,21 +3473,42 @@ mod tests {
         let raw = r##"<html><body><article><h1>A headline</h1><p>First line <a class="texture-source-ref" href="#source-src_1" data-source-id="src_1">A title<sup>[1]</sup></a>.</p><section class="texture-sources"><h2>Sources</h2><ol><li id="source-src_1"><span class="source-title">A &amp; B title</span> <a href="https://example.com/a?x=1&amp;y=2">https://example.com/a?x=1&amp;y=2</a><blockquote>Captured &quot;quote&quot; here.</blockquote></li></ol></section></article></body></html>"##;
         let (html, sources) = parse_story_document(raw);
         assert!(!html.contains("texture-sources"));
-        assert!(html.contains("First line [1]."));
+        assert!(html.contains("First line <a href=\"#source-src_1\">[1]</a>."));
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].title, "A & B title");
         assert_eq!(sources[0].url, "https://example.com/a?x=1&y=2");
         assert_eq!(sources[0].snapshot, "Captured \"quote\" here.");
         assert_eq!(url_host(&sources[0].url), "example.com");
+        assert!(sources[0].route.is_none());
     }
 
     #[test]
-    fn adjacent_identical_citation_markers_collapse() {
+    fn adjacent_identical_citation_links_collapse() {
         let raw = r##"<html><body><article><p>December 17 <a class="texture-source-ref" href="#source-src_1" data-source-id="src_1"><sup>[1]</sup></a> <a class="texture-source-ref" href="#source-src_1" data-source-id="src_1"><sup>[1]</sup></a>.</p><p>Record of the Year <a class="texture-source-ref" href="#source-src_3" data-source-id="src_3"><sup>[3]</sup></a> <a class="texture-source-ref" href="#source-src_3" data-source-id="src_3"><sup>[3]</sup></a> and <a class="texture-source-ref" href="#source-src_3" data-source-id="src_3"><sup>[3]</sup></a> <a class="texture-source-ref" href="#source-src_4" data-source-id="src_4"><sup>[4]</sup></a>.</p></article></body></html>"##;
         let (html, _) = parse_story_document(raw);
-        assert!(html.contains("December 17 [1]."));
-        assert!(!html.contains("[1] [1]"));
-        assert!(html.contains("Record of the Year [3] and [3] [4]."));
+        assert!(html.contains("December 17 <a href=\"#source-src_1\">[1]</a>."));
+        assert!(!html.contains("#source-src_1\">[1]</a> <a"));
+        assert!(html.contains(
+            "Record of the Year <a href=\"#source-src_3\">[3]</a> and <a href=\"#source-src_3\">[3]</a> <a href=\"#source-src_4\">[4]</a>."
+        ));
+    }
+
+    #[test]
+    fn story_and_source_refs_keep_their_routes_from_export_attributes() {
+        let raw = r##"<html><body><article><p>See <a class="texture-source-ref" href="#source-src_9" data-source-id="src_9" data-kind="story" data-route="/pub/texture/cited"><sup>[1]</sup></a> and <a class="texture-story-ref" data-kind="story" data-route="/pub/texture/linked">the other story</a>.</p><section class="texture-sources"><ol><li id="source-src_9" data-kind="story" data-route="/pub/texture/cited"><span class="source-title">Cited story</span><a href="https://choir.news/pub/texture/cited">https://choir.news/pub/texture/cited</a></li></ol></section></article></body></html>"##;
+        let (html, sources) = parse_story_document(raw);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].route.as_deref(), Some("/pub/texture/cited"));
+        assert!(html.contains("<a href=\"#source-src_9\">[1]</a>"));
+        assert!(html.contains(
+            "<a class=\"texture-story-ref\" data-kind=\"story\" data-route=\"/pub/texture/linked\" href=\"/pub/texture/linked\">"
+        ));
+        assert_eq!(
+            story_route_from_target("https://choir.news/pub/texture/linked?ref=1#top").as_deref(),
+            Some("/pub/texture/linked")
+        );
+        assert!(story_route_from_target("https://example.com/pub/texture/linked").is_none());
+        assert!(story_route_from_target("#source-src_9").is_none());
     }
 
     #[test]
@@ -3078,6 +3528,74 @@ mod tests {
         assert_eq!(programme.queue.len(), 2);
         assert_eq!(programme.queue[1].title, "Story three");
         assert!(programme.queue[1].speech_url.is_none());
+    }
+
+    #[test]
+    fn newspaper_bar_names_the_five_persistent_controls() {
+        let bar = newspaper_bar();
+        let labels: Vec<(&str, &str)> = bar
+            .iter()
+            .map(|(action, label, _)| (action.as_str(), label.as_str()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                (NEWSPAPER_PREV, "Prev"),
+                (NEWSPAPER_NEXT, "Next"),
+                (NEWSPAPER_STORIES, "Stories"),
+                (NEWSPAPER_RELATED, "Related"),
+                (NEWSPAPER_RADIO, "Radio"),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_citation_opens_the_source_sheet_and_back_returns_to_the_article() {
+        let mut app = Choir::default();
+        let mut context = Context::default();
+        app.view = View::Article;
+        app.book_open = true;
+        app.newspaper_open = true;
+        app.reading_route = Some("/pub/texture/story".into());
+        app.reading_title = Some("A story".into());
+        app.story_sources = vec![Source {
+            id: "src_1".into(),
+            title: "A source".into(),
+            url: "https://example.com/a".into(),
+            snapshot: "A captured excerpt.".into(),
+            route: Some("/pub/texture/cited".into()),
+        }];
+        app.open_newspaper_link(&mut context, "#source-src_1");
+        assert_eq!(app.view, View::Source);
+        assert!(app.source_from_article);
+        assert_eq!(app.source_index, Some(0));
+        assert_eq!(app.source_return_view, View::Article);
+        app.on_action(&mut context, ActionId::BACK);
+        assert_eq!(app.view, View::Article);
+        assert!(!app.source_from_article);
+        assert!(app.source_index.is_none());
+    }
+
+    #[test]
+    fn a_story_opens_as_a_newspaper_page_with_its_bar_and_inline_links() {
+        let mut app = Choir::default();
+        let mut context = Context::default();
+        let raw = r##"<html><body><article><h1>A headline</h1><p>Read <a class="texture-story-ref" data-kind="story" data-route="/pub/texture/next">the next story</a> and the note <a class="texture-source-ref" href="#source-src_1" data-source-id="src_1"><sup>[1]</sup></a>.</p><section class="texture-sources"><ol><li id="source-src_1" data-kind="story" data-route="/pub/texture/cited"><span class="source-title">Cited story</span></li></ol></section></article></body></html>"##;
+        let (html, sources) = parse_story_document(raw);
+        let html = inject_story_meta(&html, &StoryMeta::default(), &[]);
+        app.open_newspaper_bytes(&mut context, "story.html", html.as_bytes(), "A headline");
+        assert!(app.book_open);
+        assert!(app.newspaper_open);
+        app.story_sources = sources;
+        app.reading_route = Some("/pub/texture/story".into());
+        app.reading_title = Some("A headline".into());
+        app.view = View::Article;
+        let screen = app.reading_screen("A headline").expect("newspaper screen");
+        assert!(screen.page_turns.is_none());
+        let nav = screen.nav_bar.as_ref().expect("persistent bar");
+        assert_eq!(nav.destinations.len(), 5);
+        assert_eq!(nav.selected, Some(2));
+        assert!(screen.validate(&CLARA_BW_METRICS).is_empty());
     }
 
     #[test]

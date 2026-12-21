@@ -53,6 +53,7 @@ use kobo_read::{Memory, Outcome, Reader};
 use kobo_sdk::{
     Context, DisplayMetrics, PictureHandle, Screen, Task, TaskId, TaskOutcome, TilePicture,
 };
+use kobo_ui::Glyph;
 
 /// The most pictures one document may have room reserved for.
 ///
@@ -666,6 +667,42 @@ impl BookView {
             Some(copy) => copy.screen(),
             None => reader.screen(title),
         })
+    }
+
+    /// Switches the open document to or from newspaper mode.
+    ///
+    /// The book-facing API (`screen`, `open_bytes` and the surrounding
+    /// bookview behavior) is unchanged. Only the application's newspaper
+    /// screen uses this mode.
+    pub fn set_newspaper(&mut self, context: &Context, on: bool) -> bool {
+        let Some(reader) = self.reader.as_mut() else {
+            return false;
+        };
+        reader.set_newspaper(on, &context.metrics());
+        true
+    }
+
+    /// The page to draw as a newspaper page, with the application's bottom bar.
+    #[must_use]
+    pub fn newspaper_screen(
+        &self,
+        title: &str,
+        bar: &[(String, String, Glyph)],
+        selected: Option<usize>,
+    ) -> Option<Screen> {
+        let reader = self.reader.as_ref()?;
+        title.clone_into(&mut self.titled.borrow_mut());
+        Some(match &self.copy {
+            Some(copy) => copy.screen(),
+            None => reader.newspaper_screen(title, bar, selected),
+        })
+    }
+
+    /// The target of a newspaper link action, when it is one this document
+    /// exposes.
+    #[must_use]
+    pub fn link_target(&self, action: kobo_ui::ActionId) -> Option<&str> {
+        self.reader.as_ref()?.link_target(action)
     }
 
     /// Offers an action to the open document.

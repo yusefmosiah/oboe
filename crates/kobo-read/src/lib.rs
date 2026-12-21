@@ -581,6 +581,10 @@ fn is_grapheme_boundary(text: &str, offset: usize) -> bool {
 pub mod action {
     pub const FORWARD: &str = "reader-forward";
     pub const BACK: &str = "reader-back";
+    /// A link in a newspaper page, named by its position in the document's
+    /// link list. The application resolves the target; the reader does not
+    /// jump for it.
+    pub const HREF: &str = "reader-href-";
     /// Shows the controls, or puts them away again.
     pub const CONTROLS: &str = "reader-controls";
     /// Puts away whatever is over the page and goes back to reading.
@@ -760,6 +764,10 @@ pub struct Reader {
     word: Option<word::Held>,
     /// The field a note on that word is typed into.
     note: kobo_sdk::keyboard::TextEntry,
+    /// Whether this open article is drawn as a newspaper page: no side
+    /// page-turn zones or reading menu, a reserved bottom bar, and every
+    /// link target exposed to the application.
+    newspaper: bool,
 }
 
 impl Reader {
@@ -795,9 +803,54 @@ impl Reader {
             panel: *panel,
             cut: false,
             pending: false,
+            newspaper: false,
         };
         reader.repaginate(panel);
         reader
+    }
+
+    /// Switches the open document between book mode and newspaper mode.
+    ///
+    /// Newspaper mode removes the side page-turn zones and the reading menu,
+    /// reserves the bottom bar in the page measurement, and exposes every
+    /// link target instead of only links that resolve inside this document.
+    pub fn set_newspaper(&mut self, on: bool, panel: &DisplayMetrics) {
+        if self.newspaper == on {
+            return;
+        }
+        self.newspaper = on;
+        self.repaginate(panel);
+    }
+
+    /// Whether this reader is in newspaper mode.
+    #[must_use]
+    pub const fn is_newspaper(&self) -> bool {
+        self.newspaper
+    }
+
+    /// Goes to a zero-based page number without changing the remembered
+    /// logical place. Used by an application's own reading stack.
+    pub fn set_page(&mut self, page: usize) {
+        if self.pages.is_empty() {
+            self.page = 0;
+        } else {
+            self.page = page.min(self.pages.len() - 1);
+        }
+        self.found = None;
+        self.remember_position();
+    }
+
+    /// The target of a newspaper link action from [`action::HREF`].
+    #[must_use]
+    pub fn link_target(&self, action: kobo_ui::ActionId) -> Option<&str> {
+        self.document
+            .links
+            .iter()
+            .enumerate()
+            .find_map(|(index, link)| {
+                (kobo_sdk::action_id(&format!("{}{index}", action::HREF)) == action)
+                    .then_some(link.target.as_str())
+            })
     }
 
     /// Rebuilds the pages and goes back to the block that was at the top.
@@ -823,8 +876,17 @@ impl Reader {
         // line at its foot for the place as well, and the room for that line
         // comes off the page here, before a word of the book is set.
         let bars_hidden = self.memory.full_page || self.memory.bar_at_bottom;
-        let mut area = metrics.prose_area_in(!bars_hidden, false, Face::Reading);
-        self.foot = self.foot_room(panel, area);
+        let (top_bar, nav_bar) = if self.newspaper {
+            (true, true)
+        } else {
+            (!bars_hidden, false)
+        };
+        let mut area = metrics.prose_area_in(top_bar, nav_bar, Face::Reading);
+        self.foot = if self.newspaper {
+            0
+        } else {
+            self.foot_room(panel, area)
+        };
         self.foot_width = area.width;
         area.height = area.height.saturating_sub(self.foot).max(1);
         if let Some(problem) = &self.problem {
@@ -1911,6 +1973,27 @@ impl Reader {
     /// Draws whatever the reader should be looking at.
     #[must_use]
     pub fn screen(&self, title: &str) -> Screen {
+        self.screen_with_bar(title, None)
+    }
+
+    /// Draws the open document as a newspaper page with the application's
+    /// persistent bottom bar. No side page-turn zones or reading menu are
+    /// installed; every link on the page is an action the application answers.
+    #[must_use]
+    pub fn newspaper_screen(
+        &self,
+        title: &str,
+        bar: &[(String, String, Glyph)],
+        selected: Option<usize>,
+    ) -> Screen {
+        self.screen_with_bar(title, Some((bar, selected)))
+    }
+
+    fn screen_with_bar(
+        &self,
+        title: &str,
+        newspaper_bar: Option<(&[(String, String, Glyph)], Option<usize>)>,
+    ) -> Screen {
         match self.chrome {
             Chrome::Word => return self.word_screen(title),
             Chrome::Note => return self.note_screen(title),
@@ -1921,7 +2004,7 @@ impl Reader {
         }
         match self.list() {
             Some(list) => list.screen(title, self.list_page, &self.paging_of(&list, &self.panel)),
-            None => self.book_screen(title),
+            None => self.page_screen(title, newspaper_bar),
         }
     }
 
@@ -1964,6 +2047,15 @@ impl Reader {
     }
 
     fn book_screen(&self, title: &str) -> Screen {
+        self.page_screen(title, None)
+    }
+
+    fn page_screen(
+        &self,
+        title: &str,
+        newspaper_bar: Option<(&[(String, String, Glyph)], Option<usize>)>,
+    ) -> Screen {
+        let newspaper = newspaper_bar.is_some();
         let mut screen = ScreenBuilder::new("reader")
             .reading(true)
             .owns_back(!self.navigation.is_empty())
@@ -1979,6 +2071,13 @@ impl Reader {
             // The light lives inside the Aa panel, leaving the bar's second
             // control free for an application's own action.
             .top_bar_action(action::CONTROLS, "Aa");
+        if let Some((bar, selected)) = newspaper_bar {
+            screen = screen.nav_bar_marked(
+                selected,
+                bar.iter()
+                    .map(|(action, label, glyph)| (action.clone(), label.clone(), *glyph)),
+            );
+        }
         if let Some(font) = self.publisher_font {
             screen = screen.reading_font(font);
         }
@@ -2103,21 +2202,29 @@ impl Reader {
         // every Kobo ever made, and a reader holding one already knows that.
         // The middle column is the way to the controls, which is the only
         // thing on this screen a reader cannot otherwise get at.
-        screen = screen
-            .page_turns(action::BACK, action::FORWARD)
-            .reading_menu(action::CONTROLS);
-        // Holding a finger on the page asks to mark something on it, which is
-        // what a hold does in every reader anyone has used. Held on a word of
-        // the prose, it is that word that is looked up and can be kept; held
-        // anywhere else, it opens the list of this page's paragraphs rather
-        // than dropping a caret into the text: a selection dragged out by
-        // hand on E Ink means chasing a handle that redraws a third of a
-        // second behind the finger, and a paragraph is the unit a passage is
-        // marked in anyway.
-        if !self.markable().is_empty() {
-            screen = screen.hold(action::MARKING);
+        //
+        // A newspaper page has the persistent bottom bar instead: the text
+        // body belongs to its links, and no invisible zone turns the page.
+        if !newspaper {
+            screen = screen
+                .page_turns(action::BACK, action::FORWARD)
+                .reading_menu(action::CONTROLS);
+            // Holding a finger on the page asks to mark something on it, which is
+            // what a hold does in every reader anyone has used. Held on a word of
+            // the prose, it is that word that is looked up and can be kept; held
+            // anywhere else, it opens the list of this page's paragraphs rather
+            // than dropping a caret into the text: a selection dragged out by
+            // hand on E Ink means chasing a handle that redraws a third of a
+            // second behind the finger, and a paragraph is the unit a passage is
+            // marked in anyway.
+            if !self.markable().is_empty() {
+                screen = screen.hold(action::MARKING);
+            }
         }
         if self.chrome == Chrome::Hidden {
+            if newspaper {
+                return screen.build();
+            }
             // No panel over the page: a book, the reader's own hands, and the
             // muted place at the foot when the bar is kept. This is the point
             // of the reading screen.
@@ -2143,6 +2250,9 @@ impl Reader {
             Chrome::Light => screen.popover(action::LIGHT, |panel| Self::light_panel(self, panel)),
             _ => screen.popover(action::CONTROLS, |panel| self.controls_panel(panel)),
         };
+        if newspaper {
+            return panel.build();
+        }
         panel
             .top_bar_at_bottom(self.memory.bar_at_bottom)
             .build()
@@ -2263,7 +2373,7 @@ impl Reader {
         // Offered only where there is somewhere to go from, so the control
         // appears on the pages that have footnotes and stays out of the way
         // on the ones that do not.
-        if !self.links_here().is_empty() {
+        if !self.newspaper && !self.links_here().is_empty() {
             row.push((action::LINKS.to_owned(), "Links", Glyph::Globe));
         }
         row.push((action::HIGHLIGHTS.to_owned(), "Notes", Glyph::Note));
@@ -2271,30 +2381,32 @@ impl Reader {
         // to look for are typed, so this is the one control here that leads
         // to a keyboard, and it says nothing until it has been asked.
         row.push((action::FIND.to_owned(), "Find", Glyph::Search));
-        // Named rather than gestured. The bar is what teaches the tap that
-        // opens this panel, so the reader who gives it up should be one who
-        // has already found their way here and can read what they are turning
-        // off. It says what the next tap does, not what is true now, which is
-        // the one wording that never leaves somebody guessing which state they
-        // are looking at.
-        row.push((
-            action::FULL_PAGE.to_owned(),
-            if self.memory.full_page || self.memory.bar_at_bottom {
-                "Show bar"
-            } else {
-                "Full page"
-            },
-            Glyph::Reader,
-        ));
-        row.push((
-            action::BAR_BOTTOM.to_owned(),
-            if self.memory.bar_at_bottom {
-                "Bar at top"
-            } else {
-                "Bar at bottom"
-            },
-            Glyph::Previous,
-        ));
+        if !self.newspaper {
+            // Named rather than gestured. The bar is what teaches the tap that
+            // opens this panel, so the reader who gives it up should be one who
+            // has already found their way here and can read what they are turning
+            // off. It says what the next tap does, not what is true now, which is
+            // the one wording that never leaves somebody guessing which state they
+            // are looking at.
+            row.push((
+                action::FULL_PAGE.to_owned(),
+                if self.memory.full_page || self.memory.bar_at_bottom {
+                    "Show bar"
+                } else {
+                    "Full page"
+                },
+                Glyph::Reader,
+            ));
+            row.push((
+                action::BAR_BOTTOM.to_owned(),
+                if self.memory.bar_at_bottom {
+                    "Bar at top"
+                } else {
+                    "Bar at bottom"
+                },
+                Glyph::Previous,
+            ));
+        }
         // Four across at most: a fifth control on this panel would be narrower
         // than a fingertip, and the row wraps rather than shrinking. When it
         // wraps, the rows are made as even as they can be: five controls set
@@ -2349,6 +2461,30 @@ impl Reader {
     /// list: there is no browser here, and a run of underlined words that
     /// cannot do anything is worse than prose.
     fn links_in(&self, piece: &Piece) -> Vec<(String, usize, usize)> {
+        if self.newspaper {
+            let mut found: Vec<(String, usize, usize)> = Vec::new();
+            let mut cursor = 0usize;
+            for (index, link) in self.document.links.iter().enumerate() {
+                if Locator::try_from(link.block) != Ok(piece.block) || link.text.is_empty() {
+                    continue;
+                }
+                let Some(relative) = piece
+                    .text
+                    .get(cursor..)
+                    .and_then(|tail| tail.find(&link.text))
+                else {
+                    continue;
+                };
+                let start = cursor + relative;
+                let end = start + link.text.len();
+                if found.iter().any(|(_, from, to)| start < *to && *from < end) {
+                    continue;
+                }
+                found.push((format!("{}{index}", action::HREF), start, end));
+                cursor = end;
+            }
+            return found;
+        }
         let mut found: Vec<(String, usize, usize)> = Vec::new();
         for link in &self.document.links {
             if Locator::try_from(link.block) != Ok(piece.block) {
@@ -9481,7 +9617,9 @@ mod tests {
 #[cfg(test)]
 mod article_tests {
     use super::{Kind, Locator, Memory, Piece, Reader};
+    use crate::tests::book;
     use kobo_doc::{Block, BlockStyle, Document, RichBlock};
+    use kobo_ui::{ActionId, Glyph};
     use std::collections::BTreeMap;
 
     fn panel() -> kobo_ui::DisplayMetrics {
@@ -10349,5 +10487,98 @@ mod article_tests {
             shown(&reader),
             ["prose", "prose", "prose", "space", "prose", "prose", "prose", "space", "prose"]
         );
+    }
+
+    fn newspaper_bar() -> Vec<(String, String, Glyph)> {
+        vec![
+            ("newspaper-prev".into(), "Prev".into(), Glyph::Previous),
+            ("newspaper-next".into(), "Next".into(), Glyph::Next),
+            ("newspaper-stories".into(), "Stories".into(), Glyph::News),
+            ("newspaper-related".into(), "Related".into(), Glyph::Globe),
+            ("newspaper-radio".into(), "Radio".into(), Glyph::Headphones),
+        ]
+    }
+
+    #[test]
+    fn newspaper_mode_drops_page_zones_reserves_the_bar_and_exposes_every_link() {
+        let document = Document {
+            blocks: vec![Block::Paragraph(
+                "Read the linked story, then the note [1] and again [1].".into(),
+            )],
+            links: vec![
+                kobo_doc::Link {
+                    block: 0,
+                    text: "linked story".into(),
+                    target: "/pub/texture/next".into(),
+                },
+                kobo_doc::Link {
+                    block: 0,
+                    text: "[1]".into(),
+                    target: "#source-src_1".into(),
+                },
+                kobo_doc::Link {
+                    block: 0,
+                    text: "[1]".into(),
+                    target: "https://example.com/note".into(),
+                },
+            ],
+            ..Document::default()
+        };
+        let mut reader = Reader::open(document, Memory::default(), &panel());
+        let book = reader.screen("A Book");
+        assert!(book.page_turns.is_some());
+        assert!(book.nav_bar.is_none());
+        reader.set_newspaper(true, &panel());
+        let screen = reader.newspaper_screen("A Story", &newspaper_bar(), Some(2));
+        assert!(screen.page_turns.is_none());
+        assert!(screen.nav_bar.is_some());
+        assert!(
+            screen.validate(&panel()).is_empty(),
+            "{:?}",
+            screen.validate(&panel())
+        );
+        let layout = screen.layout_with(&panel(), &kobo_ui::Chrome::with_back(true));
+        let links: Vec<ActionId> = layout
+            .nodes
+            .iter()
+            .filter_map(|node| match node.kind {
+                kobo_ui::LayoutKind::InlineLink(action) => Some(action),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            links.len(),
+            3,
+            "every link on the page is offered: {links:?}"
+        );
+        assert_eq!(reader.link_target(links[0]), Some("/pub/texture/next"));
+        assert_eq!(reader.link_target(links[1]), Some("#source-src_1"));
+        assert_eq!(
+            reader.link_target(links[2]),
+            Some("https://example.com/note")
+        );
+    }
+
+    #[test]
+    fn every_newspaper_page_fits_with_the_bar_and_book_mode_is_unchanged() {
+        let mut reader = Reader::open(book(24), Memory::default(), &panel());
+        let book_pages = reader.page_count();
+        let book_screen = reader.screen("Pride and Prejudice");
+        assert!(book_screen.page_turns.is_some());
+        reader.set_newspaper(true, &panel());
+        assert!(reader.page_count() >= book_pages);
+        for page in 0..reader.page_count() {
+            reader.set_page(page);
+            let screen = reader.newspaper_screen("Pride and Prejudice", &newspaper_bar(), Some(2));
+            let problems = screen.validate(&panel());
+            assert!(
+                problems.is_empty(),
+                "newspaper page {} does not fit: {problems:?}",
+                page + 1
+            );
+        }
+        reader.set_newspaper(false, &panel());
+        assert_eq!(reader.page_count(), book_pages);
+        assert!(reader.screen("Pride and Prejudice").page_turns.is_some());
     }
 }
